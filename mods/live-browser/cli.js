@@ -32,6 +32,9 @@ const HELP = `live-browser ${VERSION}: a real Chromium inside a Herdr pane
   live-browser setup [--column]    add Ctrl+click on localhost links to the shown
                                    layout; --column also adds a browser column
   live-browser action <command>    drive the page (for agents), see below
+  live-browser config              how the bar and device frames look (follows your
+                                   Herdr theme by default); config set <key> <value>,
+                                   config reset
   live-browser upgrade             install the latest version
   live-browser version
 
@@ -300,6 +303,39 @@ function setup(args) {
   console.log(`backup: ${backup}`);
 }
 
+// How the bar and frames look. Keys: frames (on/off), colorScheme
+// (page | light | dark: what pages see as prefers-color-scheme), and
+// theme.<part> = an SGR code ("1", "2", "38;5;244", "38;2;82;112;143", "" plain).
+function config(args) {
+  const { THEME_DEFAULTS, LOOK_DEFAULTS } = require("./look.js");
+  const file = path.join(STATE, "config.json");
+  let c = {};
+  try { c = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+  const [sub, key, ...rest] = args;
+  if (sub === "reset") { try { fs.unlinkSync(file); } catch {} return console.log("back to the defaults"); }
+  if (sub === "set") {
+    if (!key || !rest.length) fail("config set <key> <value>, e.g. config set theme.frame \"38;5;244\"");
+    const value = rest.join(" ");
+    if (key === "frames") c.frames = !/^(off|false|no|0)$/i.test(value);
+    else if (key === "colorScheme") {
+      if (!["page", "light", "dark"].includes(value)) fail("colorScheme is page, light or dark");
+      c.colorScheme = value;
+    } else if (key.startsWith("theme.") && key.slice(6) in THEME_DEFAULTS) {
+      const part = key.slice(6);
+      const v = part === "dots" ? value.split(/[ ,]+/) : value;
+      const codes = Array.isArray(v) ? v : [v];
+      if (codes.some((x) => x && !/^\d+(;\d+)*$/.test(x))) fail("a theme value is an SGR code like 1, 2, 31, 38;5;244 or 38;2;82;112;143");
+      c.theme = { ...(c.theme || {}), [part]: v };
+    } else fail(`unknown key ${key}; keys: frames, colorScheme, ${Object.keys(THEME_DEFAULTS).map((k) => "theme." + k).join(", ")}`);
+    fs.mkdirSync(STATE, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(c, null, 2) + "\n");
+  } else if (sub) fail("config, config set <key> <value>, or config reset");
+  const merged = { ...LOOK_DEFAULTS, ...c, theme: { ...THEME_DEFAULTS, ...(c.theme || {}) } };
+  const show = (code) => (Array.isArray(code) ? code.map(show).join(" ") : `\x1b[${code || 0}m${code || "plain"}\x1b[0m`);
+  console.log(`${file}\n\nframes       ${merged.frames ? "on" : "off"}\ncolorScheme  ${merged.colorScheme}`);
+  for (const [k, v] of Object.entries(merged.theme)) console.log(`theme.${k.padEnd(11)} ${show(v)}`);
+}
+
 function upgrade() {
   const cmd = `irm https://raw.githubusercontent.com/${REPO}/main/install.ps1 | iex`;
   const r = spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd], { stdio: "inherit" });
@@ -319,6 +355,7 @@ async function main() {
     case "close": return close();
     case "action": return action(rest);
     case "setup": return setup(rest);
+    case "config": return config(rest);
     case "upgrade": return upgrade();
     case "version": case "--version": case "-v": return console.log(VERSION);
     case "help": case "--help": case "-h": return console.log(HELP);

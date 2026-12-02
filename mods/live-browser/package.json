@@ -1,6 +1,6 @@
 {
   "name": "herdr-live-browser",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A real Chromium inside a Herdr pane, on Windows",
   "private": true,
   "bin": { "live-browser": "cli.js" },

@@ -32,6 +32,31 @@ const WEB_WIDTH = 1280; // CSS px of the desktop view
 const PHONE = { width: 390, height: 844 }; // CSS px of the mobile view
 fs.mkdirSync(STATE, { recursive: true });
 
+// ---------- look ----------
+// No colors of its own by default: the bar and frames use the terminal's
+// foreground, dim, bold, reverse and its ANSI red/yellow/green, so they follow
+// whatever Herdr theme is on. Each part is an SGR code ("2", "1;4", "38;5;244",
+// "38;2;82;112;143"), set in <state>/config.json under "theme"; "" means plain.
+// `live-browser config` shows and sets them. Changes apply within a second.
+const CONFIG_FILE = path.join(STATE, "config.json");
+const { THEME_DEFAULTS } = require("./look.js");
+let theme = { ...THEME_DEFAULTS };
+let look = { frames: true, colorScheme: "page" }; // colorScheme: page | light | dark
+let configStamp = "";
+function loadConfig() {
+  let stamp = "";
+  try { stamp = String(fs.statSync(CONFIG_FILE).mtimeMs); } catch {}
+  if (stamp === configStamp) return false;
+  configStamp = stamp;
+  let c = {};
+  try { c = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")); } catch {}
+  theme = { ...THEME_DEFAULTS, ...(c.theme || {}) };
+  look = { frames: c.frames !== false, colorScheme: ["light", "dark"].includes(c.colorScheme) ? c.colorScheme : "page" };
+  return true;
+}
+loadConfig();
+const sgr = (code) => (code ? `\x1b[${code}m` : "");
+
 // ---------- Chrome ----------
 
 function findChrome() {
@@ -154,6 +179,8 @@ let editing = null; // URL text being typed in the bar
 let status = "";
 let bar = []; // clickable bar regions: { from, to, action }
 
+const termColors = { fg: null, bg: null };
+
 function area() {
   // Row 1: the bar. Last row: status. Between: the page.
   return { col: 1, row: 2, cols: term.cols, rows: Math.max(3, term.rows - 2) };
@@ -166,7 +193,8 @@ let frames = [];
 function layoutViews() {
   const a = area();
   frames = [];
-  if (mode === "fit") {
+  if (mode === "fit" || !look.frames) {
+    if (mode !== "fit") return plainViews(a);
     const boxW = a.cols * cellW(), boxH = a.rows * cellH();
     const dsf = fitScale();
     const css = { width: Math.floor(boxW / dsf), height: Math.floor(boxH / dsf) };
@@ -226,35 +254,56 @@ function layoutViews() {
   });
 }
 
+// Web, Mobile and Both without device frames: the views side by side, top-aligned.
+function plainViews(a) {
+  const kinds = mode === "both" ? ["web", "mobile"] : [mode];
+  const pxH = a.rows * cellH();
+  const pc = mode === "both" ? Math.max(8, Math.min(Math.round(a.cols * 0.42), Math.ceil((pxH * PHONE.width) / PHONE.height / cellW()))) : a.cols;
+  let col = a.col;
+  return kinds.map((kind) => {
+    const cols = mode === "both" ? (kind === "mobile" ? pc : a.cols - pc - 1) : a.cols;
+    const boxW = cols * cellW();
+    let css, dsf;
+    if (kind === "mobile") { css = { ...PHONE }; dsf = Math.min(boxW / PHONE.width, pxH / PHONE.height); }
+    else { dsf = Math.min(1.5, boxW / WEB_WIDTH); css = { width: WEB_WIDTH, height: Math.max(200, Math.floor(pxH / dsf)) }; }
+    const imgCols = Math.max(1, Math.min(cols, Math.round((css.width * dsf) / cellW())));
+    const imgRows = Math.max(1, Math.min(a.rows, Math.round((css.height * dsf) / cellH())));
+    const spec = { kind, slot: kind === "mobile" ? "phone" : "main", css, dsf, rect: { col: col + Math.floor((cols - imgCols) / 2), row: a.row, cols: imgCols, rows: imgRows } };
+    col += cols + 1;
+    return spec;
+  });
+}
+
 function drawFrames() {
-  const dim = `${ESC}[38;5;248m`, rst = `${ESC}[0m`;
+  if (!look.frames) return;
+  const line = sgr(theme.frame), text = sgr(theme.label), rst = "\x1b[0m";
+  const dots = (gap) => theme.dots.map((c) => sgr(c) + "●" + rst).join(gap);
   let s = `${ESC}7`;
   for (const f of frames) {
     if (f.kind === "caption") {
-      const dots = `${ESC}[38;5;203m●${ESC}[38;5;221m ●${ESC}[38;5;114m ●${rst}`;
       const label = f.label.slice(0, Math.max(0, f.cols - 8));
-      s += `${ESC}[${f.row};${f.col}H ${dots}  ${dim}${label}${rst}`;
+      s += `${ESC}[${f.row};${f.col}H ${dots(" ")}  ${text}${label}${rst}`;
     } else if (f.kind === "window") {
       const w = f.cols - 2;
-      const dots = `${ESC}[38;5;203m●${ESC}[38;5;221m●${ESC}[38;5;114m●${rst}`;
       const label = w >= f.label.length + 10 ? ` ${f.label} ` : "";
       const rest = Math.max(0, w - 6 - label.length);
-      s += `${ESC}[${f.row};${f.col}H${dim}╭─ ${rst}${dots}${dim} ${rst}${label}${dim}${"─".repeat(rest)}╮`;
+      s += `${ESC}[${f.row};${f.col}H${line}╭─ ${rst}${dots("")}${line} ${rst}${text}${label}${rst}${line}${"─".repeat(rest)}╮`;
       for (let r = 1; r < f.rows - 1; r++) s += `${ESC}[${f.row + r};${f.col}H│${ESC}[${f.row + r};${f.col + f.cols - 1}H│`;
       s += `${ESC}[${f.row + f.rows - 1};${f.col}H╰${"─".repeat(w)}╯${rst}`;
     } else {
       const w = f.cols - 2;
       const label = f.label.length + 4 <= w ? f.label : "";
       const left = Math.floor((w - label.length) / 2);
-      s += `${ESC}[${f.row};${f.col}H${dim}╭${"─".repeat(left)}${rst}${label}${dim}${"─".repeat(w - left - label.length)}╮`;
+      s += `${ESC}[${f.row};${f.col}H${line}╭${"─".repeat(left)}${rst}${text}${label}${rst}${line}${"─".repeat(w - left - label.length)}╮`;
       for (let r = 1; r < f.rows - 1; r++) s += `${ESC}[${f.row + r};${f.col}H│${ESC}[${f.row + r};${f.col + f.cols - 1}H│`;
       const notch = Math.max(0, Math.min(6, w - 2));
       const side = Math.floor((w - notch) / 2);
-      s += `${ESC}[${f.row + f.rows - 1};${f.col}H╰${"─".repeat(side)}${rst}${ESC}[38;5;240m${"━".repeat(notch)}${dim}${"─".repeat(w - side - notch)}╯${rst}`;
+      s += `${ESC}[${f.row + f.rows - 1};${f.col}H╰${"─".repeat(side)}${rst}${sgr(theme.homeBar)}${"━".repeat(notch)}${rst}${line}${"─".repeat(w - side - notch)}╯${rst}`;
     }
   }
   out(s + `${ESC}8`);
 }
+
 
 async function ensureViews() {
   const specs = layoutViews();
@@ -281,6 +330,9 @@ async function ensureViews() {
       if (s.kind === "mobile") await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }, sessionId);
     }
     Object.assign(v, { kind: s.kind, css: s.css, dsf: s.dsf, rect: s.rect });
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-color-scheme", value: look.colorScheme === "page" ? "" : look.colorScheme }],
+    }, v.session).catch(() => {});
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: s.css.width, height: s.css.height, deviceScaleFactor: s.dsf, mobile: s.kind === "mobile",
     }, v.session);
@@ -317,10 +369,12 @@ async function localPage() {
   const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   const cards = servers.map((x) => `<a href="${esc(x.url)}"><b>${esc(x.url.replace(/^https?:\/\//, ""))}</b><span>${esc(x.title || "")}</span></a>`).join("")
     || "<p>No dev server found on the usual ports (5173, 3000, 8080, …). Press Ctrl+L to type a URL.</p>";
+  // The terminal's own colors when it told us (OSC 10/11), else light.
+  const fg = termColors.fg || "#1d2330", bg = termColors.bg || "#f6f7f9";
   const html = `<!doctype html><meta charset="utf-8"><title>Local</title><style>
-body{font:15px system-ui,sans-serif;margin:32px;color:#1d2330;background:#f6f7f9}h1{font-size:18px;margin:0 0 16px}
-a{display:block;padding:14px 16px;margin:0 0 10px;background:#fff;border:1px solid #e1e4ea;border-radius:10px;color:inherit;text-decoration:none}
-a:hover{border-color:#52708f}b{display:block}span{color:#6b7385;font-size:13px}p{color:#6b7385}</style>
+body{font:15px system-ui,sans-serif;margin:32px;color:${fg};background:${bg}}h1{font-size:18px;margin:0 0 16px}
+a{display:block;padding:14px 16px;margin:0 0 10px;background:color-mix(in srgb,${fg} 4%,${bg});border:1px solid color-mix(in srgb,${fg} 14%,${bg});border-radius:10px;color:inherit;text-decoration:none}
+a:hover{border-color:color-mix(in srgb,${fg} 45%,${bg})}b{display:block}span,p{color:color-mix(in srgb,${fg} 60%,${bg});font-size:13px}</style>
 <h1>Local dev servers</h1>${cards}`;
   return "data:text/html;charset=utf-8," + encodeURIComponent(html);
 }
@@ -353,7 +407,7 @@ function drawFrame(v, data) {
 }
 
 function drawBar() {
-  const dim = `${ESC}[2m`, rev = `${ESC}[7m`, bold = `${ESC}[1m`, rst = `${ESC}[0m`;
+  const rst = `${ESC}[0m`;
   bar = [];
   let x = 1;
   let s = "";
@@ -362,16 +416,20 @@ function drawBar() {
     s += style + text + rst;
     x += text.length;
   };
-  add(" ☰ Local ", "home", bold); add(" ");
-  add(" ◀ ", "back"); add(" ▶ ", "forward"); add("  ⟳  ", "reload", bold); add(" ");
-  const modes = [["fit", " Fit "], ["web", " Web "], ["mobile", " Mobile "], ["both", " Both "]];
+  // Narrow panes get a compact bar, so it never wraps.
+  const compact = term.cols < 72;
+  add(compact ? " ☰ " : " ☰ Local ", "home", sgr(theme.button)); add(compact ? "" : " ");
+  add(" ◀ ", "back", sgr(theme.nav)); add(" ▶ ", "forward", sgr(theme.nav)); add(compact ? " ⟳ " : "  ⟳  ", "reload", sgr(theme.button)); add(" ");
+  const modes = compact
+    ? [["fit", " Fit"], ["web", " Web"], ["mobile", " Mob"], ["both", " Both "]]
+    : [["fit", " Fit "], ["web", " Web "], ["mobile", " Mobile "], ["both", " Both "]];
   const right = modes.map((m) => m[1]).join("").length + 1;
-  const room = Math.max(10, term.cols - x - right - 1);
+  const room = Math.max(4, term.cols - x - right - 1);
   const text = editing !== null ? editing + "▏" : url.startsWith("data:") ? "Local dev servers" : url;
   const shown = text.length > room ? "…" + text.slice(text.length - room + 1) : text.padEnd(room);
-  add(shown, "edit", editing !== null ? `${ESC}[4m` : "");
+  add(shown, "edit", sgr(editing !== null ? theme.editing : theme.url));
   add(" ");
-  for (const [m, label] of modes) add(label, "mode:" + m, mode === m ? rev + bold : dim);
+  for (const [m, label] of modes) add(label, "mode:" + m, sgr(mode === m ? theme.modeActive : theme.mode));
   out(`${ESC}7${ESC}[1;1H${ESC}[2K` + s + `${ESC}8`);
   drawStatus();
   drawFrames();
@@ -381,7 +439,7 @@ function drawStatus() {
   const info = `CDP http://127.0.0.1:${PORT}`;
   const msg = status ? ` · ${status}` : " · click to focus, scroll, type";
   const line = (info + msg).slice(0, term.cols - 1);
-  out(`${ESC}7${ESC}[${term.rows};1H${ESC}[2K${ESC}[2m${line}${ESC}[0m${ESC}8`);
+  out(`${ESC}7${ESC}[${term.rows};1H${ESC}[2K${sgr(theme.status)}${line}${ESC}[0m${ESC}8`);
 }
 
 // ---------- input ----------
@@ -480,7 +538,15 @@ async function onInput(chunk) {
   pending += chunk.toString("utf8");
   while (pending) {
     let m;
-    if ((m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(pending))) {
+    if ((m = /^\x1b\](1[01]);rgb:([0-9a-f]+)\/([0-9a-f]+)\/([0-9a-f]+)(?:\x07|\x1b\\)/i.exec(pending))) {
+      pending = pending.slice(m[0].length);
+      const hex = (h) => h.slice(0, 2).padStart(2, "0");
+      termColors[m[1] === "10" ? "fg" : "bg"] = "#" + hex(m[2]) + hex(m[3]) + hex(m[4]);
+      continue;
+    } else if ((m = /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.exec(pending))) {
+      pending = pending.slice(m[0].length); // another OSC reply: not for the page
+      continue;
+    } else if ((m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(pending))) {
       pending = pending.slice(m[0].length);
       await mouse(+m[1], +m[2], +m[3], m[4] === "m");
     } else if ((m = /^\x1b\[8;(\d+);(\d+)t/.exec(pending))) {
@@ -591,6 +657,7 @@ async function main() {
   process.stdout.on("resize", () => { askSize(); resized(); });
   setInterval(askSize, 1500);
   askSize(); // the text area in pixels and cells; answered on stdin
+  out(`${ESC}]10;?${ESC}\\${ESC}]11;?${ESC}\\`); // its colors, for the list page
 
   const { chrome, version } = await startChrome();
   const cleanup = () => {
@@ -626,7 +693,8 @@ async function main() {
 
   // Links opened from elsewhere (launch.js) arrive through this file.
   let last = "";
-  setInterval(() => {
+  setInterval(async () => {
+    if (loadConfig()) { laidOut = ""; out(`${ESC}[2J`); await ensureViews().catch(() => {}); drawBar(); }
     let s = "";
     try { s = fs.readFileSync(OPEN_FILE, "utf8"); } catch { return; }
     if (s && s !== last) {
