@@ -21,6 +21,8 @@ A light Christmas layout for [Herdr](https://herdr.dev): glowing bulbs across th
 
 ## The browser column
 
+The browser is [herdr-live-browser](https://github.com/hastella/herdr-live-browser), included here; install it on its own for the `live-browser` command (agent actions, `upgrade`).
+
 - Needs Node 20+ and Chrome or Edge (set `LIVE_BROWSER_CHROME` to its path if it isn't found). It draws with the Kitty graphics protocol, which Herdr terminals support, and works on Windows.
 - The column lists the dev servers answering on the usual ports (5173, 3000, 8080, …). Click one to open it, or Ctrl+click a `localhost` URL in any terminal.
 - The bar: **☰ Local** goes back to the server list (the browser keeps running; **Back to browser** returns to it), ◀ ▶ ⟳, the URL (click it or press Ctrl+L to type one), and **Fit / Web / Mobile / Both**.

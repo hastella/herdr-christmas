@@ -1,0 +1,10 @@
+{
+  "name": "herdr-live-browser",
+  "version": "0.1.0",
+  "description": "A real Chromium inside a Herdr pane, on Windows",
+  "private": true,
+  "bin": { "live-browser": "cli.js" },
+  "engines": { "node": ">=20" },
+  "license": "MIT",
+  "repository": "github:hastella/herdr-live-browser"
+}

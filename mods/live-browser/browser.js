@@ -6,8 +6,10 @@
 // (Playwright's connectOverCDP, Browser Use), so an agent can drive it while you
 // watch, and you can click in between without disconnecting it.
 //
-// Run with: node --experimental-websocket browser.js [url]
-// Open a URL from outside: write it to <state>/open.txt (launch.js does this).
+// Run with: node --experimental-websocket browser.js [url] [--mode=fit|web|mobile|both]
+//   [--port=9333] [--scale=1.5] [--slot]   (--slot: shown in a layout's browser column)
+// Open a URL from outside: write "url\nstamp\nmode" to <state>/open.txt (launch.js does this).
+// While it runs, <state>/cdp.json says where it is: pid, port, url, mode, page target.
 
 "use strict";
 const fs = require("fs");
@@ -23,7 +25,7 @@ const OPEN_FILE = path.join(STATE, "open.txt");
 const INFO_FILE = path.join(STATE, "cdp.json");
 // Options come as arguments (hc run starts programs with the core's environment):
 //   browser.js [url] [--mode=fit|web|mobile|both] [--port=9333] [--scale=1.5]
-const ARGS = Object.fromEntries(process.argv.slice(2).filter((a) => a.startsWith("--")).map((a) => a.slice(2).split("=")));
+const ARGS = Object.fromEntries(process.argv.slice(2).filter((a) => a.startsWith("--")).map((a) => { const [k, ...v] = a.slice(2).split("="); return [k, v.length ? v.join("=") : "1"]; }));
 const URL_ARG = process.argv.slice(2).find((a) => !a.startsWith("--"));
 const PORT = Number(ARGS.port || process.env.LIVE_BROWSER_PORT || 9333);
 const WEB_WIDTH = 1280; // CSS px of the desktop view
@@ -147,7 +149,7 @@ let cdp;
 let mode = ["fit", "web", "mobile", "both"].find((m) => m === (ARGS.mode || process.env.LIVE_BROWSER_MODE)) || "fit";
 // Screen pixels per CSS pixel for "fit". The cell height stands in for the window's zoom.
 const fitScale = () => Number(ARGS.scale || process.env.LIVE_BROWSER_SCALE) || Math.max(1, Math.min(3, cellH() / 25));
-let url = URL_ARG || "about:blank";
+let url = URL_ARG || "";
 let editing = null; // URL text being typed in the bar
 let status = "";
 let bar = []; // clickable bar regions: { from, to, action }
@@ -230,10 +232,39 @@ function normalizeUrl(s) {
   return "https://www.google.com/search?q=" + encodeURIComponent(s);
 }
 
+// A page listing the dev servers that answer, for a browser that isn't in a column.
+async function localPage() {
+  let servers = [];
+  try {
+    const r = require("child_process").spawnSync(process.execPath, [path.join(__dirname, "detect.js")], { encoding: "utf8", windowsHide: true, timeout: 5000 });
+    servers = JSON.parse(r.stdout || "[]");
+  } catch {}
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  const cards = servers.map((x) => `<a href="${esc(x.url)}"><b>${esc(x.url.replace(/^https?:\/\//, ""))}</b><span>${esc(x.title || "")}</span></a>`).join("")
+    || "<p>No dev server found on the usual ports (5173, 3000, 8080, …). Press Ctrl+L to type a URL.</p>";
+  const html = `<!doctype html><meta charset="utf-8"><title>Local</title><style>
+body{font:15px system-ui,sans-serif;margin:32px;color:#1d2330;background:#f6f7f9}h1{font-size:18px;margin:0 0 16px}
+a{display:block;padding:14px 16px;margin:0 0 10px;background:#fff;border:1px solid #e1e4ea;border-radius:10px;color:inherit;text-decoration:none}
+a:hover{border-color:#52708f}b{display:block}span{color:#6b7385;font-size:13px}p{color:#6b7385}</style>
+<h1>Local dev servers</h1>${cards}`;
+  return "data:text/html;charset=utf-8," + encodeURIComponent(html);
+}
+
+function writeInfo() {
+  const main = views.find((v) => v.slot === "main") || views[0];
+  try {
+    fs.writeFileSync(INFO_FILE, JSON.stringify({
+      cdp: `http://127.0.0.1:${PORT}`, port: PORT, pid: process.pid, url: url.startsWith("data:") ? "local" : url, mode,
+      target: main ? main.target : null, slot: Boolean(ARGS.slot), terminal: process.env.HC_TERMINAL_ID || null,
+    }, null, 2));
+  } catch {}
+}
+
 async function go(to) {
   url = normalizeUrl(to);
   for (const v of views) await navigate(v, url);
   drawBar();
+  writeInfo();
 }
 
 // ---------- drawing ----------
@@ -261,7 +292,7 @@ function drawBar() {
   const modes = [["fit", " Fit "], ["web", " Web "], ["mobile", " Mobile "], ["both", " Both "]];
   const right = modes.map((m) => m[1]).join("").length + 1;
   const room = Math.max(10, term.cols - x - right - 1);
-  const text = editing !== null ? editing + "▏" : url;
+  const text = editing !== null ? editing + "▏" : url.startsWith("data:") ? "Local dev servers" : url;
   const shown = text.length > room ? "…" + text.slice(text.length - room + 1) : text.padEnd(room);
   add(shown, "edit", editing !== null ? `${ESC}[4m` : "");
   add(" ");
@@ -334,9 +365,13 @@ async function barAction(action) {
       if (e) await cdp.send("Page.navigateToHistoryEntry", { entryId: e.id }, w.session).catch(() => {});
     }
   } else if (action === "home") {
-    // Back to the dev-server list; this browser keeps running behind it.
-    require("child_process").spawn(process.execPath, [path.join(__dirname, "launch.js"), "--home"],
-      { stdio: "ignore", windowsHide: true, detached: true }).unref();
+    if (ARGS.slot) {
+      // Back to the column's dev-server list; this browser keeps running behind it.
+      require("child_process").spawn(process.execPath, [path.join(__dirname, "launch.js"), "--home"],
+        { stdio: "ignore", windowsHide: true, detached: true }).unref();
+    } else {
+      await go(await localPage());
+    }
   } else if (action === "reload") {
     for (const w of views) await cdp.send("Page.reload", {}, w.session).catch(() => {});
   } else if (action === "edit") {
@@ -347,6 +382,7 @@ async function barAction(action) {
     out(`${ESC}[2J`);
     await ensureViews();
     drawBar();
+    writeInfo();
   }
   void v;
 }
@@ -483,12 +519,12 @@ async function main() {
   const { chrome, version } = await startChrome();
   const cleanup = () => {
     try { chrome.kill(); } catch {}
-    try { require("child_process").spawnSync(process.execPath, [path.join(__dirname, "launch.js"), "--unbind"], { stdio: "ignore", windowsHide: true }); } catch {} out(`${ESC}[?1000l${ESC}[?1002l${ESC}[?1006l${ESC}[?25h${ESC}[?1049l`); };
+    try { if (JSON.parse(fs.readFileSync(INFO_FILE, "utf8")).pid === process.pid) fs.unlinkSync(INFO_FILE); } catch {}
+    if (ARGS.slot) try { require("child_process").spawnSync(process.execPath, [path.join(__dirname, "launch.js"), "--unbind"], { stdio: "ignore", windowsHide: true }); } catch {} out(`${ESC}[?1000l${ESC}[?1002l${ESC}[?1006l${ESC}[?25h${ESC}[?1049l`); };
   process.on("exit", cleanup);
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(0));
   chrome.on("exit", () => { status = "Chrome exited"; drawStatus(); setTimeout(() => process.exit(1), 1500); });
 
-  fs.writeFileSync(INFO_FILE, JSON.stringify({ cdp: `http://127.0.0.1:${PORT}`, ws: version.webSocketDebuggerUrl, pid: process.pid }, null, 2));
   cdp = new Cdp(version.webSocketDebuggerUrl);
   await cdp.open();
   const targets = await cdp.send("Target.getTargets");
@@ -501,12 +537,14 @@ async function main() {
       cdp.send("Page.screencastFrameAck", { sessionId: msg.params.sessionId }, v.session).catch(() => {});
       drawFrame(v, msg.params.data);
     } else if (msg.method === "Page.frameNavigated" && !msg.params.frame.parentId) {
-      if (v === (focusView || views[0])) { url = msg.params.frame.url; v.url = url; drawBar(); }
+      if (v === (focusView || views[0])) { url = msg.params.frame.url; v.url = url; drawBar(); writeInfo(); }
     }
   });
 
   await new Promise((r) => setTimeout(r, 150)); // let the pixel size answer arrive
+  if (!url) url = await localPage();
   await ensureViews();
+  writeInfo();
   laidOut = `${term.cols}x${term.rows}/${term.pxW}x${term.pxH}`;
   drawBar();
 
@@ -515,7 +553,12 @@ async function main() {
   setInterval(() => {
     let s = "";
     try { s = fs.readFileSync(OPEN_FILE, "utf8"); } catch { return; }
-    if (s && s !== last) { last = s; const to = s.split("\n")[0]; if (to) go(to); }
+    if (s && s !== last) {
+      last = s;
+      const [to, , m] = s.split("\n");
+      if (m && ["fit", "web", "mobile", "both"].includes(m.trim()) && m.trim() !== mode) barAction("mode:" + m.trim());
+      if (to) go(to);
+    }
   }, 400);
   try { last = fs.readFileSync(OPEN_FILE, "utf8"); } catch {}
 }
