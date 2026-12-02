@@ -225,7 +225,10 @@ function layoutViews() {
     } else if (mode === "both") {
       const innerCols = cols - 2, innerRows = a.rows - 2;
       const dsf = Math.min(1.5, (innerCols * cellW()) / WEB_WIDTH);
-      const height = Math.min(Math.floor((innerRows * cellH()) / dsf), Math.round(WEB_WIDTH * 0.625));
+      // As tall as the phone beside it (at least 16:10), so the two stand level.
+      const pdsf = Math.min(((pc - 4) * cellW()) / PHONE.width, (innerRows * cellH()) / PHONE.height);
+      const phonePx = Math.round((PHONE.height * pdsf) / cellH()) * cellH();
+      const height = Math.max(Math.round(WEB_WIDTH * 0.625), Math.floor(Math.min(innerRows * cellH(), phonePx) / dsf));
       const css = { width: WEB_WIDTH, height };
       const imgCols = Math.max(1, Math.min(innerCols, Math.round((css.width * dsf) / cellW())));
       const imgRows = Math.max(1, Math.min(innerRows, Math.round((css.height * dsf) / cellH())));
