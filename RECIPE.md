@@ -4,13 +4,15 @@ A soft, light Christmas window: a string of glowing bulbs across the top, a
 twinkling tree in a pink corner of the sidebar, and a parade along the bottom
 where a bichon in a Santa hat, Rudolph and Santa hop back and forth between
 piles of presents. The terminals stay plain white; the chrome is a calm
-gray-blue. The sidebar lists agents by project folder as a tree.
+gray-blue. The sidebar lists agents by project folder as a tree, and a
+column on the right keeps every agent, its sub-agents and the shown
+project's git changes in view.
 
 ![Herdr Christmas](preview.png)
 
 ## What you see
 
-Left to right: a 268px sidebar, then the work column.
+Left to right: a 268px sidebar, the work column, then a 340px agents column.
 
 **Sidebar** (`chrome` #eef1f4), top to bottom:
 
@@ -44,6 +46,17 @@ Left to right: a 268px sidebar, then the work column.
   fading in and out.
 - **Status** (28px): the shipped `workspace-status` bar.
 
+**Agents column** (`chrome`, 340px, 260 to 700px), top to bottom:
+
+- **Lights** (22px), the same wire, `props.offset: 8`.
+- **Agents** (half the rest, min 90px): `agents-right`, a clone of the
+  shipped `agents` list grouped by Needs you / Working / Idle. Agents an
+  agent started (`hc run` from inside it) hang under it on tree lines, so a
+  planner shows its developer and qa.
+- **Changes** (the other half, min 160px, 8px padding): the shipped
+  `changes` mod for the shown space's folder: changed files, the open
+  file's diff and a commit box.
+
 **Theme** `christmas`: terminal background `#ffffff`, text `#2b3138`,
 selection `#d3dbe4`, cursor and accent `#52708f`, canvas `#e6eaee`, chrome
 `#eef1f4`, border `#d3dae2`, and a rose/green/gold ANSI palette.
@@ -62,6 +75,9 @@ selection `#d3dbe4`, cursor and accent `#52708f`, canvas `#e6eaee`, chrome
   walking the same way, even after hours or a resize. Each turns to face its
   direction (`-l0` / `-r0` sprites) and hops 3px every 440ms. There are no
   leg frames. Rudolph's nose has a red halo that glows every 1.6s.
+- **Agents column:** click an agent to show its tab; click a sub-agent
+  without a tab to peek at it. It stays expanded even when the left sidebar
+  is collapsed to its rail.
 - **Projects:** a working agent shows a spinner, a blocked one a `!` and a
   "Needs you" pill on its project, done a dot, idle a ring. Click a row to
   focus that agent; click a project to fold it (remembered); hover a project
@@ -75,7 +91,9 @@ selection `#d3dbe4`, cursor and accent `#52708f`, canvas `#e6eaee`, chrome
   terminal padding `[14, 12]`. Tree: root row → `sidebar` column
   (`xmas-lights-side`, `brand`, `projects`, `xmas-tree`, `sidebar-footer`) and
   `work` column (`xmas-lights-top`, `tabs`, `work-body` row with `main` tab
-  block and the hidden `panel` stack, `xmas-parade`, `status`). The lights
+  block and the hidden `panel` stack, `xmas-parade`, `status`) and
+  `agents-right` column (`agents-right-top`, `agents-right-list`,
+  `agents-right-changes`). The lights
   blocks and `tabs`/`brand` have `window_drag: true`.
 - `themes/christmas.json`.
 - Mods, all `"place": "none"`:
@@ -87,6 +105,9 @@ selection `#d3dbe4`, cursor and accent `#52708f`, canvas `#e6eaee`, chrome
   - `project-tree`: `spaces()`, `agents()`, `home()`, `pickFolder()`,
     `setAgentOrder()`; commands `pane.focus`, `space.select`, `tab.select`,
     `tab.new`, `space.new`.
+  - `agents-right`: cloned from the shipped `agents` (0.1.17); the only
+    change is `collapsed = false`, so it never follows the left sidebar's
+    rail width.
 - Shipped mods used as-is: `workspace-chrome`, `tabs`, `pane`, `files`,
   `changes`, `workspace-status`.
 
@@ -106,6 +127,10 @@ selection `#d3dbe4`, cursor and accent `#52708f`, canvas `#e6eaee`, chrome
   (60ms) later, or the first transition doesn't show.
 - Block `colors`/`background` don't recolor shipped mods that paint
   `theme().chrome` themselves; clone them if you need that.
+- The Changes panel shows real file contents of the shown folder,
+  untracked files included. A space whose folder sits inside a huge or
+  unintended repository (a home folder with a stray `.git`) lists those
+  files and opens the first diff.
 - The pinks and grays are written as hex for this light theme; on a dark
   theme the decorations stay light.
 
@@ -119,4 +144,6 @@ selection `#d3dbe4`, cursor and accent `#52708f`, canvas `#e6eaee`, chrome
   own at the same speed, hop, turn at the walls, and never walk stacked on
   top of each other, including after resizing the window.
 - Two spaces in the same folder show as one project in the sidebar.
+- The right column lists agents with their sub-agents nested, and Changes
+  follows the shown space's folder.
 - `herdr-app check` passes for each folder in `mods/`.
