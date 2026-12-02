@@ -13,15 +13,14 @@
         {
           "id": "xmas-lights-side",
           "type": "block",
-          "size": {
-            "px": 22
-          },
-          "window_drag": true,
           "content": {
             "mod": "xmas-lights",
             "props": {
               "offset": 0
             }
+          },
+          "size": {
+            "px": 22
           },
           "background": {
             "gradient": [
@@ -29,7 +28,8 @@
               "#eef1f4"
             ],
             "angle": 180
-          }
+          },
+          "window_drag": true
         },
         {
           "id": "brand",
@@ -56,11 +56,11 @@
         {
           "id": "xmas-tree",
           "type": "block",
-          "size": {
-            "px": 260
-          },
           "content": {
             "mod": "xmas-tree"
+          },
+          "size": {
+            "px": 260
           }
         },
         {
@@ -92,15 +92,14 @@
         {
           "id": "xmas-lights-top",
           "type": "block",
-          "size": {
-            "px": 22
-          },
-          "window_drag": true,
           "content": {
             "mod": "xmas-lights",
             "props": {
               "offset": 4
             }
+          },
+          "size": {
+            "px": 22
           },
           "background": {
             "gradient": [
@@ -108,7 +107,8 @@
               "#eef1f4"
             ],
             "angle": 180
-          }
+          },
+          "window_drag": true
         },
         {
           "id": "tabs",
@@ -194,11 +194,11 @@
         {
           "id": "xmas-parade",
           "type": "block",
-          "size": {
-            "px": 72
-          },
           "content": {
             "mod": "xmas-parade"
+          },
+          "size": {
+            "px": 72
           }
         },
         {
@@ -215,27 +215,20 @@
       "resizable": false
     },
     {
-      "id": "agents-right",
+      "id": "browser-column",
       "type": "column",
-      "size": {
-        "px": 340
-      },
-      "min": 260,
-      "max": 700,
-      "background": "chrome",
       "children": [
         {
-          "id": "agents-right-top",
+          "id": "browser-column-top",
           "type": "block",
-          "size": {
-            "px": 22
-          },
-          "window_drag": true,
           "content": {
             "mod": "xmas-lights",
             "props": {
               "offset": 8
             }
+          },
+          "size": {
+            "px": 22
           },
           "background": {
             "gradient": [
@@ -243,36 +236,34 @@
               "#eef1f4"
             ],
             "angle": 180
-          }
+          },
+          "window_drag": true
         },
         {
-          "id": "agents-right-list",
-          "type": "block",
-          "size": {
-            "weight": 1
-          },
-          "min": 120,
-          "padding": [
-            6,
-            0
+          "id": "browser-stack",
+          "type": "stack",
+          "children": [
+            {
+              "id": "browser-launcher",
+              "type": "block",
+              "content": {
+                "mod": "live-browser"
+              }
+            }
           ],
-          "content": {
-            "mod": "agents-right"
-          }
-        },
-        {
-          "id": "agents-right-changes",
-          "type": "block",
+          "active": "browser-launcher",
           "size": {
             "weight": 1
           },
-          "min": 160,
-          "padding": 8,
-          "content": {
-            "mod": "changes"
-          }
+          "min": 240
         }
-      ]
+      ],
+      "size": {
+        "px": 560
+      },
+      "min": 360,
+      "max": 1100,
+      "background": "chrome"
     }
   ],
   "background": "canvas",
@@ -288,6 +279,9 @@
   "traffic_lights": [
     12,
     16
+  ],
+  "link_handlers": [
+    "live-browser"
   ],
   "theme": "christmas"
 }

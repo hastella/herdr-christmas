@@ -3,7 +3,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, spaces, theme, run, pickFolder, setAgentOrder, home } from "herdr";
+import { agents, spaces, terminals, theme, run, pickFolder, setAgentOrder, home } from "herdr";
 
 const ICON = "mods/workspace-chrome";
 const TILES = ["#5b7fd6", "#3fa46a", "#8b6cd9", "#2a9d8f", "#e07a4f", "#c2569b", "#5f7891"];
@@ -11,6 +11,13 @@ const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 const norm = (p) => (p ?? "").replace(/[\\/]+$/, "").toLowerCase();
 const base = (p) => (p ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "~";
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+// A sub-agent without a pane isn't in agents(): use its raw word, error counting as
+// blocked. Its done is the parent's news, so it shows as idle.
+const kidStatus = (k, listed) => {
+  if (listed.has(k.address)) return listed.get(k.address);
+  const s = k.status;
+  return s === "error" ? "blocked" : s === "done" ? "idle" : s;
+};
 const hash = (s) => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
 
 export default class ProjectTree extends View {
@@ -27,8 +34,11 @@ export default class ProjectTree extends View {
 
   // Spaces grouped by folder; one row per tab.
   projects() {
+    const list = agents();
+    this.listed = new Map(list.map((a) => [a.address, a.status]));
+    const all = terminals();
     const byTab = new Map();
-    for (const a of agents()) if (!byTab.has(a.tab) || RANK[a.status] > RANK[byTab.get(a.tab).status]) byTab.set(a.tab, a);
+    for (const a of list) if (!byTab.has(a.tab) || RANK[a.status] > RANK[byTab.get(a.tab).status]) byTab.set(a.tab, a);
     const groups = new Map();
     const homeKey = norm(home());
     for (const s of spaces()) {
@@ -43,10 +53,25 @@ export default class ProjectTree extends View {
       if (s.active) g.active = true;
       for (const tab of s.tabs) {
         const a = byTab.get(tab.id);
-        g.items.push({ space: s.id, tab, agent: a, status: a?.status ?? null });
+        const kids = a ? this.tree(all, a.address) : [];
+        // A blocked helper makes its tab (and project) need you too.
+        const top = kids.reduce((m, k) => {
+          const st = kidStatus(k.t, this.listed);
+          return (RANK[st] ?? 0) > (RANK[m] ?? 0) ? st : m;
+        }, a?.status ?? null);
+        g.items.push({ space: s.id, tab, agent: a, status: a?.status ?? null, top, kids });
       }
     }
     return [...groups.values()];
+  }
+
+  // Live sub-agents of `addr` (started with hc run inside it), depth first, with tree lines.
+  tree(all, addr, lead = []) {
+    const kids = all.filter((k) => k.parent === addr && k.state === "live");
+    return kids.flatMap((k, i) => {
+      const last = i === kids.length - 1;
+      return [{ t: k, lines: [...lead, last ? "└" : "├"] }, ...this.tree(all, k.address, [...lead, last ? "" : "│"])];
+    });
   }
 
   status(t, st) {
@@ -64,8 +89,8 @@ export default class ProjectTree extends View {
 
   header(t, g, open) {
     const n = g.items.length;
-    const needs = g.items.some((i) => i.status === "blocked");
-    const top = g.items.reduce((m, i) => ((RANK[i.status] ?? 0) > (RANK[m] ?? 0) ? i.status : m), null);
+    const needs = g.items.some((i) => i.top === "blocked");
+    const top = g.items.reduce((m, i) => ((RANK[i.top] ?? 0) > (RANK[m] ?? 0) ? i.top : m), null);
     const hover = this.hovered === g.key;
     const tile = TILES[hash(g.key) % TILES.length];
     return h_flex()
@@ -119,14 +144,43 @@ export default class ProjectTree extends View {
       .child(this.status(t, item.status));
   }
 
+  // A helper under its tab: tree lines, its icon, name and status.
+  subRow(t, k, lines, tabLast) {
+    const st = kidStatus(k, this.listed);
+    const p = k.program;
+    const pic = p?.icon ? (p.tint ? svg(p.icon).size(13).flex_none().text_color(t.foreground) : image(p.icon).w(13).h(13).flex_none())
+      : svg(`${ICON}/terminal.svg`).size(13).flex_none().text_color(t.dim);
+    return h_flex()
+      .id(`pk-${k.address}`)
+      .h(26).pl(16).pr(8).flex_none().items_center().rounded(8)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : run("terminal.peek", { terminal: k.address })))
+      // The tab's own tree line keeps running past its helpers unless the tab was the last.
+      .child(div().relative().w(12).h(26).mr(8).flex_none()
+        .when(!tabLast, (el) => el.child(div().absolute().left(0).top(0).w(1).h(26).border_l(1.5).border_color(t.input))))
+      .children(lines.map((l) => div().relative().w(14).h(26).flex_none()
+        .when(l === "│", (el) => el.child(div().absolute().left(6).top(0).w(1).h(26).border_l(1.5).border_color(t.input)))
+        .when(l === "├" || l === "└", (el) => el
+          .child(div().absolute().left(6).top(0).w(8).h(13).border_l(1.5).border_b(1.5).rounded_bl(5).border_color(t.input))
+          .when(l === "├", (e) => e.child(div().absolute().left(6).top(13).w(1).h(13).border_l(1.5).border_color(t.input))))))
+      .child(div().ml(4).mr(7).child(pic))
+      .child(div().flex_1().min_w(0).truncate().text_size(12.3).text_color(st === "idle" ? t.muted : t.foreground)
+        .child(k.name || k.template || p?.name || k.address))
+      .child(this.status(t, st));
+  }
+
   render() {
     const t = theme();
     const groups = this.projects();
     setAgentOrder(groups.flatMap((g) => g.items.filter((i) => i.agent).map((i) => i.agent.address)));
-    const total = groups.reduce((n, g) => n + g.items.filter((i) => i.agent).length, 0);
+    const total = groups.reduce((n, g) => n + g.items.reduce((m, i) => m + (i.agent ? 1 + i.kids.length : 0), 0), 0);
     const rows = groups.flatMap((g) => {
       const open = !this.folded.has(g.key);
-      return [this.header(t, g, open), ...(open ? g.items.map((i, k) => this.row(t, i, k === g.items.length - 1)) : [])];
+      return [this.header(t, g, open), ...(open ? g.items.flatMap((i, k) => {
+        const last = k === g.items.length - 1;
+        return [this.row(t, i, last), ...i.kids.map((s) => this.subRow(t, s.t, s.lines, last))];
+      }) : [])];
     });
     return v_flex()
       .size_full().min_h(0).bg(t.chrome).text_size(13)

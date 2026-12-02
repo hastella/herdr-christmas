@@ -1,0 +1,526 @@
+// live-browser: a real Chromium drawn inside a Herdr terminal.
+//
+// Headless Chrome renders the page; its CDP screencast frames are drawn into this
+// terminal with the Kitty graphics protocol, and mouse, wheel and keys typed here
+// are sent back to the page. The browser stays open to other CDP clients
+// (Playwright's connectOverCDP, Browser Use), so an agent can drive it while you
+// watch, and you can click in between without disconnecting it.
+//
+// Run with: node --experimental-websocket browser.js [url]
+// Open a URL from outside: write it to <state>/open.txt (launch.js does this).
+
+"use strict";
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const http = require("http");
+const { spawn } = require("child_process");
+
+const ESC = "\x1b";
+const ST = ESC + String.fromCharCode(92);
+const STATE = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), ".cache"), "herdr-live-browser");
+const OPEN_FILE = path.join(STATE, "open.txt");
+const INFO_FILE = path.join(STATE, "cdp.json");
+// Options come as arguments (hc run starts programs with the core's environment):
+//   browser.js [url] [--mode=fit|web|mobile|both] [--port=9333] [--scale=1.5]
+const ARGS = Object.fromEntries(process.argv.slice(2).filter((a) => a.startsWith("--")).map((a) => a.slice(2).split("=")));
+const URL_ARG = process.argv.slice(2).find((a) => !a.startsWith("--"));
+const PORT = Number(ARGS.port || process.env.LIVE_BROWSER_PORT || 9333);
+const WEB_WIDTH = 1280; // CSS px of the desktop view
+const PHONE = { width: 390, height: 844 }; // CSS px of the mobile view
+fs.mkdirSync(STATE, { recursive: true });
+
+// ---------- Chrome ----------
+
+function findChrome() {
+  const env = process.env.LIVE_BROWSER_CHROME;
+  const pf = process.env.ProgramFiles || "C:\\Program Files";
+  const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+  const local = process.env.LOCALAPPDATA || "";
+  const list = [
+    env,
+    path.join(pf, "Google/Chrome/Application/chrome.exe"),
+    path.join(pf86, "Google/Chrome/Application/chrome.exe"),
+    path.join(local, "Google/Chrome/Application/chrome.exe"),
+    path.join(pf86, "Microsoft/Edge/Application/msedge.exe"),
+    path.join(pf, "Microsoft/Edge/Application/msedge.exe"),
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ];
+  return list.find((p) => p && fs.existsSync(p));
+}
+
+function getJson(url) {
+  return new Promise((resolve, reject) => {
+    http.get(url, (res) => {
+      let body = "";
+      res.on("data", (d) => (body += d));
+      res.on("end", () => { try { resolve(JSON.parse(body)); } catch (e) { reject(e); } });
+    }).on("error", reject);
+  });
+}
+
+async function startChrome() {
+  const exe = findChrome();
+  if (!exe) throw new Error("Chrome or Edge not found. Set LIVE_BROWSER_CHROME to its path.");
+  // A browser killed hard (hc kill on Windows) leaves its Chrome behind on our port: close it,
+  // or the new Chrome would hand off to it and exit.
+  try {
+    const old = await getJson(`http://127.0.0.1:${PORT}/json/version`);
+    const ws = new WebSocket(old.webSocketDebuggerUrl);
+    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+    ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      try { await getJson(`http://127.0.0.1:${PORT}/json/version`); } catch { break; }
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  } catch { /* nothing there */ }
+  const chrome = spawn(exe, [
+    "--headless=new",
+    `--remote-debugging-port=${PORT}`,
+    `--user-data-dir=${path.join(STATE, "profile")}`,
+    "--no-first-run", "--no-default-browser-check", "--mute-audio",
+    "--disable-features=Translate", "--hide-crash-restore-bubble",
+    "about:blank",
+  ], { stdio: "ignore", windowsHide: true });
+  for (let i = 0; i < 100; i++) {
+    try { return { chrome, version: await getJson(`http://127.0.0.1:${PORT}/json/version`) }; }
+    catch { await new Promise((r) => setTimeout(r, 100)); }
+  }
+  throw new Error(`Chrome did not open its debugging port ${PORT} (another browser on it?)`);
+}
+
+// ---------- CDP (one socket, flat sessions) ----------
+
+class Cdp {
+  constructor(url) {
+    this.ws = new WebSocket(url);
+    this.next = 1;
+    this.pending = new Map();
+    this.handlers = [];
+    this.ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
+      } else if (msg.method) for (const h of this.handlers) h(msg);
+    };
+  }
+  open() { return new Promise((res, rej) => { this.ws.onopen = res; this.ws.onerror = rej; }); }
+  send(method, params = {}, sessionId) {
+    const id = this.next++;
+    this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+  }
+  on(fn) { this.handlers.push(fn); }
+}
+
+// ---------- terminal ----------
+
+const out = (s) => process.stdout.write(s);
+const term = { cols: process.stdout.columns || 80, rows: process.stdout.rows || 24, pxW: 0, pxH: 0 };
+const cellW = () => (term.pxW ? term.pxW / term.cols : 9);
+const cellH = () => (term.pxH ? term.pxH / term.rows : 18);
+
+function kitty(b64, id, cols, rows) {
+  let s = "";
+  for (let i = 0; i < b64.length; i += 4096) {
+    const more = i + 4096 < b64.length ? 1 : 0;
+    const chunk = b64.slice(i, i + 4096);
+    s += i === 0
+      ? `${ESC}_Ga=T,f=100,t=d,i=${id},p=1,q=2,C=1,c=${cols},r=${rows},m=${more};${chunk}${ST}`
+      : `${ESC}_Gm=${more},q=2;${chunk}${ST}`;
+  }
+  return s;
+}
+
+// ---------- state ----------
+
+const views = []; // { kind: "web"|"mobile", session, target, css: {w,h}, dsf, rect: {col,row,cols,rows}, ids: [a,b], flip, frame }
+let cdp;
+// fit: the page at its natural size in this column; web: a 1280px desktop scaled down;
+// mobile: a phone; both: desktop and phone side by side.
+let mode = ["fit", "web", "mobile", "both"].find((m) => m === (ARGS.mode || process.env.LIVE_BROWSER_MODE)) || "fit";
+// Screen pixels per CSS pixel for "fit". The cell height stands in for the window's zoom.
+const fitScale = () => Number(ARGS.scale || process.env.LIVE_BROWSER_SCALE) || Math.max(1, Math.min(3, cellH() / 25));
+let url = URL_ARG || "about:blank";
+let editing = null; // URL text being typed in the bar
+let status = "";
+let bar = []; // clickable bar regions: { from, to, action }
+
+function area() {
+  // Row 1: the bar. Last row: status. Between: the page.
+  return { col: 1, row: 2, cols: term.cols, rows: Math.max(3, term.rows - 2) };
+}
+
+function layoutViews() {
+  const a = area();
+  const pxW = a.cols * cellW(), pxH = a.rows * cellH();
+  const kinds = mode === "both" ? ["web", "mobile"] : [mode];
+  const phoneShare = mode === "both" ? Math.min(0.42, (pxH * PHONE.width / PHONE.height) / pxW + 0.02) : 1;
+  let col = a.col;
+  return kinds.map((kind) => {
+    const cols = mode === "both" ? (kind === "mobile" ? Math.max(8, Math.round(a.cols * phoneShare)) : a.cols - Math.max(8, Math.round(a.cols * phoneShare)) - 1) : a.cols;
+    const boxW = cols * cellW(), boxH = pxH;
+    let css, dsf;
+    if (kind === "mobile") { css = { ...PHONE }; dsf = Math.min(boxW / PHONE.width, boxH / PHONE.height); }
+    else if (kind === "fit") { dsf = fitScale(); css = { width: Math.floor(boxW / dsf), height: Math.floor(boxH / dsf) }; }
+    else { dsf = Math.min(1.5, boxW / WEB_WIDTH); css = { width: WEB_WIDTH, height: Math.max(200, Math.floor(boxH / dsf)) }; }
+    const imgCols = Math.max(1, Math.round((css.width * dsf) / cellW()));
+    const imgRows = Math.max(1, Math.round((css.height * dsf) / cellH()));
+    const rect = { col: col + Math.floor((cols - imgCols) / 2), row: a.row, cols: imgCols, rows: Math.min(imgRows, a.rows) };
+    const spec = { kind, slot: kind === "mobile" ? "phone" : "main", css, dsf, rect };
+    col += cols + 1;
+    return spec;
+  });
+}
+
+async function ensureViews() {
+  const specs = layoutViews();
+  // Drop views no longer shown.
+  for (const v of views.filter((v) => !specs.some((s) => s.slot === v.slot))) {
+    await cdp.send("Page.stopScreencast", {}, v.session).catch(() => {});
+    out(`${ESC}_Ga=d,d=I,i=${v.ids[0]},q=2${ST}${ESC}_Ga=d,d=I,i=${v.ids[1]},q=2${ST}`);
+    await cdp.send("Target.closeTarget", { targetId: v.target }).catch(() => {});
+    views.splice(views.indexOf(v), 1);
+  }
+  for (const s of specs) {
+    let v = views.find((x) => x.slot === s.slot);
+    if (!v) {
+      const target = s.slot === "main" && firstTarget ? firstTarget : (await cdp.send("Target.createTarget", { url, newWindow: true })).targetId;
+      if (s.slot === "main") firstTarget = null;
+      const { sessionId } = await cdp.send("Target.attachToTarget", { targetId: target, flatten: true });
+      v = { slot: s.slot, target, session: sessionId, ids: s.slot === "main" ? [11, 12] : [21, 22], flip: 0 };
+      views.push(v);
+      await cdp.send("Page.enable", {}, sessionId);
+      await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId).catch(() => {});
+      if (s.kind === "mobile") await cdp.send("Emulation.setUserAgentOverride", {
+        userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+      }, sessionId);
+      if (s.kind === "mobile") await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }, sessionId);
+    }
+    Object.assign(v, { kind: s.kind, css: s.css, dsf: s.dsf, rect: s.rect });
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: s.css.width, height: s.css.height, deviceScaleFactor: s.dsf, mobile: s.kind === "mobile",
+    }, v.session);
+    await cdp.send("Page.stopScreencast", {}, v.session).catch(() => {});
+    await cdp.send("Page.startScreencast", {
+      format: "png", everyNthFrame: 1,
+      maxWidth: Math.round(s.css.width * s.dsf), maxHeight: Math.round(s.css.height * s.dsf),
+    }, v.session);
+  }
+  for (const v of views) if (url && v.url !== url) await navigate(v, url);
+}
+let firstTarget = null;
+
+async function navigate(v, to) {
+  v.url = to;
+  await cdp.send("Page.navigate", { url: to }, v.session).catch((e) => (status = e.message));
+}
+
+function normalizeUrl(s) {
+  s = s.trim();
+  if (!s) return url;
+  if (/^[a-z]+:/i.test(s)) return s;
+  if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?/i.test(s) || /^[\w-]+(\.[\w-]+)+(:\d+)?(\/|$)/.test(s)) return (/^(localhost|127\.)/.test(s) ? "http://" : "https://") + s;
+  return "https://www.google.com/search?q=" + encodeURIComponent(s);
+}
+
+async function go(to) {
+  url = normalizeUrl(to);
+  for (const v of views) await navigate(v, url);
+  drawBar();
+}
+
+// ---------- drawing ----------
+
+function drawFrame(v, data) {
+  const id = v.ids[v.flip];
+  const old = v.ids[1 - v.flip];
+  v.flip = 1 - v.flip;
+  out(`${ESC}7${ESC}[${v.rect.row};${v.rect.col}H` + kitty(data, id, v.rect.cols, v.rect.rows) +
+    `${ESC}_Ga=d,d=I,i=${old},q=2${ST}${ESC}8`);
+}
+
+function drawBar() {
+  const dim = `${ESC}[2m`, rev = `${ESC}[7m`, bold = `${ESC}[1m`, rst = `${ESC}[0m`;
+  bar = [];
+  let x = 1;
+  let s = "";
+  const add = (text, action, style = "") => {
+    if (action) bar.push({ from: x, to: x + text.length - 1, action });
+    s += style + text + rst;
+    x += text.length;
+  };
+  add(" ☰ Local ", "home", bold); add(" ");
+  add(" ◀ ", "back"); add(" ▶ ", "forward"); add("  ⟳  ", "reload", bold); add(" ");
+  const modes = [["fit", " Fit "], ["web", " Web "], ["mobile", " Mobile "], ["both", " Both "]];
+  const right = modes.map((m) => m[1]).join("").length + 1;
+  const room = Math.max(10, term.cols - x - right - 1);
+  const text = editing !== null ? editing + "▏" : url;
+  const shown = text.length > room ? "…" + text.slice(text.length - room + 1) : text.padEnd(room);
+  add(shown, "edit", editing !== null ? `${ESC}[4m` : "");
+  add(" ");
+  for (const [m, label] of modes) add(label, "mode:" + m, mode === m ? rev + bold : dim);
+  out(`${ESC}7${ESC}[1;1H${ESC}[2K` + s + `${ESC}8`);
+  drawStatus();
+}
+
+function drawStatus() {
+  const info = `CDP http://127.0.0.1:${PORT}`;
+  const msg = status ? ` · ${status}` : " · click to focus, scroll, type";
+  const line = (info + msg).slice(0, term.cols - 1);
+  out(`${ESC}7${ESC}[${term.rows};1H${ESC}[2K${ESC}[2m${line}${ESC}[0m${ESC}8`);
+}
+
+// ---------- input ----------
+
+const KEYS = {
+  "\r": ["Enter", 13, "\r"], "\x7f": ["Backspace", 8], "\b": ["Backspace", 8], "\t": ["Tab", 9],
+  [`${ESC}[A`]: ["ArrowUp", 38], [`${ESC}[B`]: ["ArrowDown", 40], [`${ESC}[C`]: ["ArrowRight", 39], [`${ESC}[D`]: ["ArrowLeft", 37],
+  [`${ESC}[H`]: ["Home", 36], [`${ESC}[F`]: ["End", 35], [`${ESC}[3~`]: ["Delete", 46],
+  [`${ESC}[5~`]: ["PageUp", 33], [`${ESC}[6~`]: ["PageDown", 34], [ESC]: ["Escape", 27],
+};
+
+let focusView = null;
+let buttons = 0;
+
+function viewAt(col, row) {
+  return views.find((v) => col >= v.rect.col && col < v.rect.col + v.rect.cols && row >= v.rect.row && row < v.rect.row + v.rect.rows);
+}
+
+function toPage(v, col, row) {
+  // Cell centers → CSS px of that view.
+  const x = ((col - v.rect.col + 0.5) * cellW()) / v.dsf;
+  const y = ((row - v.rect.row + 0.5) * cellH()) / v.dsf;
+  return { x: Math.max(0, Math.min(v.css.width - 1, x)), y: Math.max(0, Math.min(v.css.height - 1, y)) };
+}
+
+async function mouse(b, col, row, release) {
+  if (row === 1 && !release && b < 32) {
+    const hit = bar.find((r) => col >= r.from && col <= r.to);
+    if (hit) return barAction(hit.action);
+    return;
+  }
+  const v = viewAt(col, row) || (b & 32 ? focusView : null);
+  if (!v) return;
+  const p = toPage(v, col, row);
+  const wheel = b & 64, motion = b & 32, btn = b & 3;
+  if (wheel) {
+    const dy = btn === 0 ? -120 : btn === 1 ? 120 : 0, dx = btn === 2 ? -120 : btn === 3 ? 120 : 0;
+    return cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: p.x, y: p.y, deltaX: dx, deltaY: dy }, v.session).catch(() => {});
+  }
+  const button = ["left", "middle", "right"][btn] || "none";
+  if (motion) return cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y, button: buttons ? button : "none", buttons }, v.session).catch(() => {});
+  focusView = v;
+  if (editing !== null) { editing = null; drawBar(); }
+  const bit = { left: 1, right: 2, middle: 4 }[button] || 0;
+  buttons = release ? buttons & ~bit : buttons | bit;
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: release ? "mouseReleased" : "mousePressed", x: p.x, y: p.y, button, buttons, clickCount: 1,
+  }, v.session).catch(() => {});
+}
+
+async function barAction(action) {
+  const v = focusView || views[0];
+  if (action === "back" || action === "forward") {
+    for (const w of views) {
+      const h = await cdp.send("Page.getNavigationHistory", {}, w.session).catch(() => null);
+      const e = h && h.entries[h.currentIndex + (action === "back" ? -1 : 1)];
+      if (e) await cdp.send("Page.navigateToHistoryEntry", { entryId: e.id }, w.session).catch(() => {});
+    }
+  } else if (action === "home") {
+    // Back to the dev-server list; this browser keeps running behind it.
+    require("child_process").spawn(process.execPath, [path.join(__dirname, "launch.js"), "--home"],
+      { stdio: "ignore", windowsHide: true, detached: true }).unref();
+  } else if (action === "reload") {
+    for (const w of views) await cdp.send("Page.reload", {}, w.session).catch(() => {});
+  } else if (action === "edit") {
+    editing = "";
+    drawBar();
+  } else if (action.startsWith("mode:")) {
+    mode = action.slice(5);
+    out(`${ESC}[2J`);
+    await ensureViews();
+    drawBar();
+  }
+  void v;
+}
+
+async function key(name, code, text, modifiers = 0) {
+  const v = focusView || views[0];
+  if (!v) return;
+  await cdp.send("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", key: name, code: name, windowsVirtualKeyCode: code, text, modifiers }, v.session).catch(() => {});
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: name, code: name, windowsVirtualKeyCode: code, modifiers }, v.session).catch(() => {});
+}
+
+async function typeText(t) {
+  const v = focusView || views[0];
+  if (v && t) await cdp.send("Input.insertText", { text: t }, v.session).catch(() => {});
+}
+
+let pending = "";
+async function onInput(chunk) {
+  pending += chunk.toString("utf8");
+  while (pending) {
+    let m;
+    if ((m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(pending))) {
+      pending = pending.slice(m[0].length);
+      await mouse(+m[1], +m[2], +m[3], m[4] === "m");
+    } else if ((m = /^\x1b\[8;(\d+);(\d+)t/.exec(pending))) {
+      // The text area in cells. On Windows, Node's own columns/rows can be stale,
+      // and clicks would land on the wrong place.
+      pending = pending.slice(m[0].length);
+      term.rows = +m[1]; term.cols = +m[2]; term.cellsKnown = true;
+      resized();
+    } else if ((m = /^\x1b\[4;(\d+);(\d+)t/.exec(pending))) {
+      pending = pending.slice(m[0].length);
+      term.pxH = +m[1]; term.pxW = +m[2];
+      resized();
+    } else if ((m = /^\x1b\[(?:\d+;)*\d*[A-Za-z~]/.exec(pending)) && pending.length > 1) {
+      pending = pending.slice(m[0].length);
+      const k = KEYS[m[0]];
+      if (editing === null && k) await key(k[0], k[1]);
+    } else if (pending[0] === ESC && pending.length === 1) {
+      pending = "";
+      if (editing !== null) { editing = null; drawBar(); } else await key("Escape", 27);
+    } else {
+      // Plain text up to the next escape.
+      const end = pending.indexOf(ESC, 1);
+      const text = end < 0 ? pending : pending.slice(0, end);
+      pending = end < 0 ? "" : pending.slice(end);
+      await plain(text);
+    }
+  }
+}
+
+async function plain(text) {
+  // Typing into the URL bar.
+  if (editing !== null) {
+    for (const ch of text) {
+      if (ch === "\r") { const to = editing; editing = null; await go(to); }
+      else if (ch === "\x7f" || ch === "\b") editing = editing.slice(0, -1);
+      else if (ch === "\x15") editing = "";
+      else if (ch >= " ") editing += ch;
+    }
+    return drawBar();
+  }
+  let run = "";
+  const flush = async () => { if (run) { await typeText(run); run = ""; } };
+  for (const ch of text) {
+    const k = KEYS[ch];
+    const c = ch.charCodeAt(0);
+    if (k) { await flush(); await key(k[0], k[1], k[2]); }
+    else if (c === 12) { await flush(); editing = ""; drawBar(); } // ctrl+L: edit the URL
+    else if (c === 18) { await flush(); await barAction("reload"); } // ctrl+R
+    else if (c > 0 && c < 27) { await flush(); const L = String.fromCharCode(c + 64); await key(L.toLowerCase(), L.charCodeAt(0), undefined, process.platform === "darwin" ? 4 : 2); }
+    else run += ch;
+  }
+  await flush();
+}
+
+// ---------- lifecycle ----------
+
+let resizeTimer = null;
+let laidOut = "";
+function resized() {
+  if (!term.cellsKnown) {
+    term.cols = process.stdout.columns || term.cols;
+    term.rows = process.stdout.rows || term.rows;
+  }
+  clearTimeout(resizeTimer);
+  if (!cdp) return; // the first answer comes before Chrome is up; main() lays out then
+  resizeTimer = setTimeout(async () => {
+    const now = `${term.cols}x${term.rows}/${term.pxW}x${term.pxH}`;
+    if (now === laidOut) return;
+    laidOut = now;
+    out(`${ESC}[2J`);
+    await ensureViews().catch((e) => (status = e.message));
+    drawBar();
+  }, 120);
+}
+// Moving the block or the window doesn't always reach us as a resize: ask again now and then.
+const askSize = () => out(`${ESC}[14t${ESC}[18t`);
+
+// Windows: Node's raw mode reads console key records only, so the mouse reports
+// the terminal sends (turned into mouse records by the console) never arrive.
+// With ENABLE_VIRTUAL_TERMINAL_INPUT on the shared console input buffer they
+// stay escape sequences, like keys. A child sharing our console sets it.
+function vtInput() {
+  const ps = `
+$sig = '[DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int n);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(System.IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(System.IntPtr h, uint m);'
+$k = Add-Type -MemberDefinition $sig -Name K -Namespace LB -PassThru
+$h = $k::GetStdHandle(-10); $m = 0
+if ($k::GetConsoleMode($h, [ref]$m)) {
+  # + VIRTUAL_TERMINAL_INPUT (0x200), - QUICK_EDIT (0x40, it eats clicks), - MOUSE_INPUT (0x10)
+  $n = (($m -bor 0x200 -bor 0x80) -band (-bnot 0x40)) -band (-bnot 0x10)
+  [void]$k::SetConsoleMode($h, $n); exit 0 } else { exit 1 }`;
+  const r = require("child_process").spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps],
+    { stdio: ["inherit", "ignore", "ignore"], windowsHide: true, timeout: 15000 });
+  if (r.status !== 0) status = "could not turn on mouse input";
+}
+
+async function main() {
+  out(`${ESC}[?1049h${ESC}[?25l${ESC}[2J${ESC}]0;Browser${ESC}\\`);
+  out(`${ESC}[?1000h${ESC}[?1002h${ESC}[?1006h`);
+  if (process.stdin.isTTY) process.stdin.setRawMode(true);
+  if (process.platform === "win32") vtInput();
+  const log = ARGS.debug ? path.join(STATE, "input.log") : null;
+  process.stdin.on("data", (d) => {
+    if (log) fs.appendFileSync(log, JSON.stringify(d.toString("utf8")) + "\n");
+    onInput(d).catch((e) => { status = e.message; drawStatus(); });
+  });
+  process.stdout.on("resize", () => { askSize(); resized(); });
+  setInterval(askSize, 1500);
+  askSize(); // the text area in pixels and cells; answered on stdin
+
+  const { chrome, version } = await startChrome();
+  const cleanup = () => {
+    try { chrome.kill(); } catch {}
+    try { require("child_process").spawnSync(process.execPath, [path.join(__dirname, "launch.js"), "--unbind"], { stdio: "ignore", windowsHide: true }); } catch {} out(`${ESC}[?1000l${ESC}[?1002l${ESC}[?1006l${ESC}[?25h${ESC}[?1049l`); };
+  process.on("exit", cleanup);
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(0));
+  chrome.on("exit", () => { status = "Chrome exited"; drawStatus(); setTimeout(() => process.exit(1), 1500); });
+
+  fs.writeFileSync(INFO_FILE, JSON.stringify({ cdp: `http://127.0.0.1:${PORT}`, ws: version.webSocketDebuggerUrl, pid: process.pid }, null, 2));
+  cdp = new Cdp(version.webSocketDebuggerUrl);
+  await cdp.open();
+  const targets = await cdp.send("Target.getTargets");
+  firstTarget = targets.targetInfos.find((t) => t.type === "page")?.targetId || null;
+
+  cdp.on((msg) => {
+    const v = views.find((x) => x.session === msg.sessionId);
+    if (!v) return;
+    if (msg.method === "Page.screencastFrame") {
+      cdp.send("Page.screencastFrameAck", { sessionId: msg.params.sessionId }, v.session).catch(() => {});
+      drawFrame(v, msg.params.data);
+    } else if (msg.method === "Page.frameNavigated" && !msg.params.frame.parentId) {
+      if (v === (focusView || views[0])) { url = msg.params.frame.url; v.url = url; drawBar(); }
+    }
+  });
+
+  await new Promise((r) => setTimeout(r, 150)); // let the pixel size answer arrive
+  await ensureViews();
+  laidOut = `${term.cols}x${term.rows}/${term.pxW}x${term.pxH}`;
+  drawBar();
+
+  // Links opened from elsewhere (launch.js) arrive through this file.
+  let last = "";
+  setInterval(() => {
+    let s = "";
+    try { s = fs.readFileSync(OPEN_FILE, "utf8"); } catch { return; }
+    if (s && s !== last) { last = s; const to = s.split("\n")[0]; if (to) go(to); }
+  }, 400);
+  try { last = fs.readFileSync(OPEN_FILE, "utf8"); } catch {}
+}
+
+main().catch((e) => {
+  out(`${ESC}[?1049l\r\nlive-browser: ${e.message}\r\n`);
+  setTimeout(() => process.exit(1), 5000);
+});
