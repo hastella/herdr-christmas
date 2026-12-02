@@ -200,6 +200,8 @@ function layoutViews() {
     const css = { width: Math.floor(boxW / dsf), height: Math.floor(boxH / dsf) };
     return [{ kind: "fit", slot: "main", css, dsf, rect: { col: a.col, row: a.row, cols: a.cols, rows: a.rows } }];
   }
+  // A pane taller than it is wide (a column): the desktop over the phone.
+  if (mode === "both" && a.rows * cellH() > a.cols * cellW() * 1.15) return stackedViews(a);
   const kinds = mode === "both" ? ["web", "mobile"] : [mode];
   // The phone takes the width its height allows (plus its outline), at most 42%.
   const phoneCols = () => {
@@ -255,6 +257,34 @@ function layoutViews() {
     spec.rect.row += shift;
     return spec;
   });
+}
+
+// Both in a tall pane: a 16:10 desktop window across the top, the phone under it,
+// the pair centered; rows the phone can't use (it's as wide as the pane) go to the window.
+function stackedViews(a) {
+  const ch = cellH(), cw = cellW();
+  const dsf = Math.min(1.5, ((a.cols - 2) * cw) / WEB_WIDTH);
+  let webRows = Math.round((WEB_WIDTH * 0.625 * dsf) / ch);
+  const phoneMaxRows = Math.floor(((a.cols - 4) * cw * PHONE.height) / PHONE.width / ch);
+  // Window frame + gap + phone frame fill the pane; the phone gets at least 40%.
+  webRows = Math.max(3, Math.min(webRows, Math.floor((a.rows - 5) * 0.6)));
+  let phoneRows = Math.min(phoneMaxRows, a.rows - webRows - 5);
+  if (phoneRows === phoneMaxRows) webRows = Math.max(webRows, a.rows - phoneRows - 5);
+  const pdsf = Math.min(((a.cols - 4) * cw) / PHONE.width, (phoneRows * ch) / PHONE.height);
+  const pCols = Math.max(1, Math.round((PHONE.width * pdsf) / cw));
+  const pRows = Math.max(1, Math.min(phoneRows, Math.round((PHONE.height * pdsf) / ch)));
+  const wCols = Math.max(1, Math.min(a.cols - 2, Math.round((WEB_WIDTH * dsf) / cw)));
+  const used = webRows + 2 + 1 + pRows + 2;
+  const top = a.row + Math.max(0, Math.floor((a.rows - used) / 2));
+  const wLeft = a.col + Math.floor((a.cols - wCols - 2) / 2);
+  const pLeft = a.col + Math.floor((a.cols - pCols - 2) / 2);
+  const pTop = top + webRows + 3;
+  frames.push({ kind: "window", col: wLeft, row: top, cols: wCols + 2, rows: webRows + 2, label: `Desktop · ${WEB_WIDTH}px` });
+  frames.push({ kind: "phone", col: pLeft, row: pTop, cols: pCols + 2, rows: pRows + 2, label: ` iPhone · ${PHONE.width}×${PHONE.height} ` });
+  return [
+    { kind: "web", slot: "main", css: { width: WEB_WIDTH, height: Math.floor((webRows * ch) / dsf) }, dsf, rect: { col: wLeft + 1, row: top + 1, cols: wCols, rows: webRows } },
+    { kind: "mobile", slot: "phone", css: { ...PHONE }, dsf: pdsf, rect: { col: pLeft + 1, row: pTop + 1, cols: pCols, rows: pRows } },
+  ];
 }
 
 // Web, Mobile and Both without device frames: the views side by side, top-aligned.
