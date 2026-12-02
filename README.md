@@ -1,6 +1,6 @@
 # herdr-christmas
 
-A light Christmas layout for [Herdr](https://herdr.dev): glowing bulbs across the top, a twinkling tree in the sidebar, and a parade of a bichon in a Santa hat, Rudolph and Santa along the bottom. The left sidebar lists agents by project folder, with the sub-agents each one started (planner → developer → qa) nested under it. The right-hand column is a real Chromium showing your dev server as a desktop page, a phone, or both side by side, so every change an agent makes shows up right away.
+A light Christmas layout for [Herdr](https://herdr.dev): glowing bulbs across the top, a twinkling tree in the sidebar, and a parade of a bichon in a Santa hat, Rudolph and Santa along the bottom. The left sidebar lists agents by project folder, with the sub-agents each one started (planner → developer → qa) nested under it. The right-hand column is a real Chromium showing your dev server as a desktop page, a phone, or both (the desktop over the phone), so every change an agent makes shows up right away.
 
 ![Herdr Christmas](preview.png)
 
