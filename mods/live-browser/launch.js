@@ -73,9 +73,12 @@ function shownLayoutHasColumn() {
 // stack's browser-slot child; without one (it exited) the stack shows its
 // browser-launcher view. Herdr drops a terminal block once its terminal ends,
 // which is why the launcher lives beside it rather than in its place.
-function bind(address) {
+// `only`: a browser that exits takes out only its own terminal; a newer one may
+// be in the slot already.
+function bind(address, only) {
   const dir = path.join(APP_HOME, "layouts");
   let files = [];
+  let changed = false;
   try { files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")); } catch {}
   for (const f of files) {
     const file = path.join(dir, f);
@@ -83,7 +86,8 @@ function bind(address) {
     try { tree = JSON.parse(fs.readFileSync(file, "utf8")); } catch { continue; }
     const before = JSON.stringify(tree);
     const walk = (n) => {
-      if (n.id === STACK && n.type === "stack") {
+      const mine = !only || (n.children || []).some((c) => c.id === SLOT && c.content?.terminal === only);
+      if (n.id === STACK && n.type === "stack" && mine) {
         const others = (n.children || []).filter((c) => c.id !== SLOT);
         n.children = address ? [...others, { id: SLOT, type: "block", content: { terminal: address } }] : others;
         n.active = address ? SLOT : others[0]?.id;
@@ -91,9 +95,15 @@ function bind(address) {
       (n.children || []).forEach(walk);
     };
     walk(tree);
-    if (JSON.stringify(tree) !== before) fs.writeFileSync(file, JSON.stringify(tree, null, 2) + "\n");
+    if (JSON.stringify(tree) !== before) { fs.writeFileSync(file, JSON.stringify(tree, null, 2) + "\n"); changed = true; }
   }
+  if (!address && !changed) return;
+  // Herdr picks up the file a moment later; selecting a child it doesn't have
+  // yet does nothing. Select after it has, and once more to be sure.
+  const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  if (changed) sleep(600);
   showInColumn(address ? SLOT : "browser-launcher");
+  if (changed) { sleep(900); showInColumn(address ? SLOT : "browser-launcher"); }
 }
 
 // The shown stack child is also remembered as a click; say which one to show.
@@ -102,7 +112,7 @@ function showInColumn(child) {
 }
 
 function main() {
-  if (argv[0] === "--unbind") return bind(null);
+  if (argv[0] === "--unbind") { const o = flag("only"); return bind(null, o === true ? undefined : o); }
   if (argv[0] === "--home") return showInColumn("browser-launcher");
 
   fs.mkdirSync(STATE, { recursive: true });

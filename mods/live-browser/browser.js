@@ -159,26 +159,101 @@ function area() {
   return { col: 1, row: 2, cols: term.cols, rows: Math.max(3, term.rows - 2) };
 }
 
+// Web, Mobile and Both draw device chrome around the page: a window caption over
+// the desktop view and a phone outline around the phone view.
+let frames = [];
+
 function layoutViews() {
   const a = area();
-  const pxW = a.cols * cellW(), pxH = a.rows * cellH();
+  frames = [];
+  if (mode === "fit") {
+    const boxW = a.cols * cellW(), boxH = a.rows * cellH();
+    const dsf = fitScale();
+    const css = { width: Math.floor(boxW / dsf), height: Math.floor(boxH / dsf) };
+    return [{ kind: "fit", slot: "main", css, dsf, rect: { col: a.col, row: a.row, cols: a.cols, rows: a.rows } }];
+  }
   const kinds = mode === "both" ? ["web", "mobile"] : [mode];
-  const phoneShare = mode === "both" ? Math.min(0.42, (pxH * PHONE.width / PHONE.height) / pxW + 0.02) : 1;
+  // The phone takes the width its height allows (plus its outline), at most 42%.
+  const phoneCols = () => {
+    const innerH = (a.rows - 2) * cellH();
+    const w = Math.ceil((innerH * PHONE.width) / PHONE.height / cellW()) + 4;
+    return Math.max(12, Math.min(Math.round(a.cols * 0.42), w));
+  };
+  const pc = mode === "both" ? phoneCols() : a.cols;
   let col = a.col;
   return kinds.map((kind) => {
-    const cols = mode === "both" ? (kind === "mobile" ? Math.max(8, Math.round(a.cols * phoneShare)) : a.cols - Math.max(8, Math.round(a.cols * phoneShare)) - 1) : a.cols;
-    const boxW = cols * cellW(), boxH = pxH;
-    let css, dsf;
-    if (kind === "mobile") { css = { ...PHONE }; dsf = Math.min(boxW / PHONE.width, boxH / PHONE.height); }
-    else if (kind === "fit") { dsf = fitScale(); css = { width: Math.floor(boxW / dsf), height: Math.floor(boxH / dsf) }; }
-    else { dsf = Math.min(1.5, boxW / WEB_WIDTH); css = { width: WEB_WIDTH, height: Math.max(200, Math.floor(boxH / dsf)) }; }
-    const imgCols = Math.max(1, Math.round((css.width * dsf) / cellW()));
-    const imgRows = Math.max(1, Math.round((css.height * dsf) / cellH()));
-    const rect = { col: col + Math.floor((cols - imgCols) / 2), row: a.row, cols: imgCols, rows: Math.min(imgRows, a.rows) };
-    const spec = { kind, slot: kind === "mobile" ? "phone" : "main", css, dsf, rect };
-    col += cols + 1;
+    const cols = mode === "both" ? (kind === "mobile" ? pc : a.cols - pc - 2) : a.cols;
+    let spec;
+    if (kind === "mobile") {
+      // Outline: label in the top border, 1 cell of side and bottom border.
+      const innerCols = cols - 4, innerRows = a.rows - 2;
+      const dsf = Math.min((innerCols * cellW()) / PHONE.width, (innerRows * cellH()) / PHONE.height);
+      const imgCols = Math.max(1, Math.round((PHONE.width * dsf) / cellW()));
+      const imgRows = Math.max(1, Math.min(innerRows, Math.round((PHONE.height * dsf) / cellH())));
+      const left = col + Math.floor((cols - imgCols - 2) / 2);
+      const rect = { col: left + 1, row: a.row + 1, cols: imgCols, rows: imgRows };
+      frames.push({ kind: "phone", col: left, row: a.row, cols: imgCols + 2, rows: imgRows + 2, label: ` iPhone · ${PHONE.width}×${PHONE.height} ` });
+      spec = { kind, slot: "phone", css: { ...PHONE }, dsf, rect };
+    } else if (mode === "both") {
+      const innerCols = cols - 2, innerRows = a.rows - 2;
+      const dsf = Math.min(1.5, (innerCols * cellW()) / WEB_WIDTH);
+      const height = Math.min(Math.floor((innerRows * cellH()) / dsf), Math.round(WEB_WIDTH * 0.625));
+      const css = { width: WEB_WIDTH, height };
+      const imgCols = Math.max(1, Math.min(innerCols, Math.round((css.width * dsf) / cellW())));
+      const imgRows = Math.max(1, Math.min(innerRows, Math.round((css.height * dsf) / cellH())));
+      const left = col + Math.floor((cols - imgCols - 2) / 2);
+      frames.push({ kind: "window", col: left, row: a.row, cols: imgCols + 2, rows: imgRows + 2, label: `Desktop · ${WEB_WIDTH}px` });
+      spec = { kind, slot: "main", css, dsf, rect: { col: left + 1, row: a.row + 1, cols: imgCols, rows: imgRows } };
+    } else {
+      const boxW = cols * cellW(), boxH = (a.rows - 1) * cellH();
+      const dsf = Math.min(1.5, boxW / WEB_WIDTH);
+      const css = { width: WEB_WIDTH, height: Math.max(200, Math.floor(boxH / dsf)) };
+      const imgCols = Math.max(1, Math.min(cols, Math.round((css.width * dsf) / cellW())));
+      const rect = { col: col + Math.floor((cols - imgCols) / 2), row: a.row + 1, cols: imgCols, rows: a.rows - 1 };
+      frames.push({ kind: "caption", col: rect.col, row: a.row, cols: imgCols, label: `Desktop · ${WEB_WIDTH}px` });
+      spec = { kind, slot: "main", css, dsf, rect };
+    }
+    col += cols + 2;
+    return spec;
+  }).map((spec, i) => {
+    // Center each device in the pane's height (frames[i] belongs to spec i).
+    if (mode === "web") return spec;
+    const f = frames[i];
+    const shift = Math.max(0, Math.floor((a.rows - f.rows) / 2));
+    f.row += shift;
+    spec.rect.row += shift;
     return spec;
   });
+}
+
+function drawFrames() {
+  const dim = `${ESC}[38;5;248m`, rst = `${ESC}[0m`;
+  let s = `${ESC}7`;
+  for (const f of frames) {
+    if (f.kind === "caption") {
+      const dots = `${ESC}[38;5;203m●${ESC}[38;5;221m ●${ESC}[38;5;114m ●${rst}`;
+      const label = f.label.slice(0, Math.max(0, f.cols - 8));
+      s += `${ESC}[${f.row};${f.col}H ${dots}  ${dim}${label}${rst}`;
+    } else if (f.kind === "window") {
+      const w = f.cols - 2;
+      const dots = `${ESC}[38;5;203m●${ESC}[38;5;221m●${ESC}[38;5;114m●${rst}`;
+      const label = w >= f.label.length + 10 ? ` ${f.label} ` : "";
+      const rest = Math.max(0, w - 6 - label.length);
+      s += `${ESC}[${f.row};${f.col}H${dim}╭─ ${rst}${dots}${dim} ${rst}${label}${dim}${"─".repeat(rest)}╮`;
+      for (let r = 1; r < f.rows - 1; r++) s += `${ESC}[${f.row + r};${f.col}H│${ESC}[${f.row + r};${f.col + f.cols - 1}H│`;
+      s += `${ESC}[${f.row + f.rows - 1};${f.col}H╰${"─".repeat(w)}╯${rst}`;
+    } else {
+      const w = f.cols - 2;
+      const label = f.label.length + 4 <= w ? f.label : "";
+      const left = Math.floor((w - label.length) / 2);
+      s += `${ESC}[${f.row};${f.col}H${dim}╭${"─".repeat(left)}${rst}${label}${dim}${"─".repeat(w - left - label.length)}╮`;
+      for (let r = 1; r < f.rows - 1; r++) s += `${ESC}[${f.row + r};${f.col}H│${ESC}[${f.row + r};${f.col + f.cols - 1}H│`;
+      const notch = Math.max(0, Math.min(6, w - 2));
+      const side = Math.floor((w - notch) / 2);
+      s += `${ESC}[${f.row + f.rows - 1};${f.col}H╰${"─".repeat(side)}${rst}${ESC}[38;5;240m${"━".repeat(notch)}${dim}${"─".repeat(w - side - notch)}╯${rst}`;
+    }
+  }
+  out(s + `${ESC}8`);
 }
 
 async function ensureViews() {
@@ -299,6 +374,7 @@ function drawBar() {
   for (const [m, label] of modes) add(label, "mode:" + m, mode === m ? rev + bold : dim);
   out(`${ESC}7${ESC}[1;1H${ESC}[2K` + s + `${ESC}8`);
   drawStatus();
+  drawFrames();
 }
 
 function drawStatus() {
@@ -520,7 +596,7 @@ async function main() {
   const cleanup = () => {
     try { chrome.kill(); } catch {}
     try { if (JSON.parse(fs.readFileSync(INFO_FILE, "utf8")).pid === process.pid) fs.unlinkSync(INFO_FILE); } catch {}
-    if (ARGS.slot) try { require("child_process").spawnSync(process.execPath, [path.join(__dirname, "launch.js"), "--unbind"], { stdio: "ignore", windowsHide: true }); } catch {} out(`${ESC}[?1000l${ESC}[?1002l${ESC}[?1006l${ESC}[?25h${ESC}[?1049l`); };
+    if (ARGS.slot) try { require("child_process").spawnSync(process.execPath, [path.join(__dirname, "launch.js"), "--unbind", ...(process.env.HC_TERMINAL_ID ? [`--only=${process.env.HC_TERMINAL_ID}`] : [])], { stdio: "ignore", windowsHide: true }); } catch {} out(`${ESC}[?1000l${ESC}[?1002l${ESC}[?1006l${ESC}[?25h${ESC}[?1049l`); };
   process.on("exit", cleanup);
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(0));
   chrome.on("exit", () => { status = "Chrome exited"; drawStatus(); setTimeout(() => process.exit(1), 1500); });
