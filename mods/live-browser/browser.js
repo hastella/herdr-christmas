@@ -445,9 +445,10 @@ function drawBar() {
   let x = 1;
   let s = "";
   const add = (text, action, style = "") => {
-    if (action) bar.push({ from: x, to: x + text.length - 1, action });
+    const w = textWidth(text);
+    if (action) bar.push({ from: x, to: x + w - 1, action });
     s += style + text + rst;
-    x += text.length;
+    x += w;
   };
   // Narrow panes get a compact bar, so it never wraps.
   const compact = term.cols < 72;
@@ -458,14 +459,20 @@ function drawBar() {
     : [["fit", " Fit "], ["web", " Web "], ["mobile", " Mobile "], ["both", " Both "]];
   const right = modes.map((m) => m[1]).join("").length + 1;
   const room = Math.max(4, term.cols - x - right - 1);
-  const text = editing !== null ? editing + "▏" : url.startsWith("data:") ? "Local dev servers" : url;
-  const shown = text.length > room ? "…" + text.slice(text.length - room + 1) : text.padEnd(room);
-  add(shown, "edit", sgr(editing !== null ? theme.editing : theme.url));
+  const text = editing !== null ? editing : url.startsWith("data:") ? "Local dev servers" : url;
+  // While editing, keep a cell free after the text for the cursor.
+  const fitted = fitEnd(text, editing !== null ? room - 1 : room);
+  const editX = x;
+  const caretX = editX + textWidth(fitted);
+  add(fitted + " ".repeat(Math.max(0, room - textWidth(fitted))), "edit", sgr(editing !== null ? theme.editing : theme.url));
   add(" ");
   for (const [m, label] of modes) add(label, "mode:" + m, sgr(mode === m ? theme.modeActive : theme.mode));
   out(`${ESC}7${ESC}[1;1H${ESC}[2K` + s + `${ESC}8`);
   drawStatus();
   drawFrames();
+  // Every other draw saves and restores the cursor, so it stays here: the IME
+  // draws what it is composing at the cursor.
+  out(editing !== null ? `${ESC}[1;${caretX}H${ESC}[?25h` : `${ESC}[?25l`);
 }
 
 function drawStatus() {
@@ -473,6 +480,76 @@ function drawStatus() {
   const msg = status ? ` · ${status}` : " · click to focus, scroll, type";
   const line = (info + msg).slice(0, term.cols - 1);
   out(`${ESC}7${ESC}[${term.rows};1H${ESC}[2K${sgr(theme.status)}${line}${ESC}[0m${ESC}8`);
+}
+
+// ---------- text width and Hangul ----------
+
+// Cells a character takes: East Asian wide and fullwidth ones take two.
+function cellWidth(ch) {
+  const c = ch.codePointAt(0);
+  if (c < 0x1100) return 1;
+  return (c <= 0x115f || (c >= 0x2e80 && c <= 0xa4cf && c !== 0x303f) || (c >= 0xac00 && c <= 0xd7a3) ||
+    (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xff60) ||
+    (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x1f300 && c <= 0x1faff) || (c >= 0x20000 && c <= 0x3fffd)) ? 2 : 1;
+}
+const textWidth = (t) => { let w = 0; for (const ch of t) w += cellWidth(ch); return w; };
+// The end of t that fits in n cells, with "…" in front when cut.
+function fitEnd(t, n) {
+  if (textWidth(t) <= n) return t;
+  const chars = [...t];
+  let w = 1, i = chars.length;
+  while (i > 0 && w + cellWidth(chars[i - 1]) <= n) w += cellWidth(chars[--i]);
+  return "…" + chars.slice(i).join("");
+}
+
+// Some terminals hand the IME's keys over as single jamo (ㅎ ㅏ ㄴ) instead of
+// syllables (한). joinJamo(prev, ch) gives what prev becomes with ch typed after it.
+const CHO = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
+const JUNG = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ";
+const JONG = ["", "ㄱ", "ㄲ", "ㄳ", "ㄴ", "ㄵ", "ㄶ", "ㄷ", "ㄹ", "ㄺ", "ㄻ", "ㄼ", "ㄽ", "ㄾ", "ㄿ", "ㅀ", "ㅁ", "ㅂ", "ㅄ", "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ"];
+const VOWEL_PAIR = { "ㅗㅏ": "ㅘ", "ㅗㅐ": "ㅙ", "ㅗㅣ": "ㅚ", "ㅜㅓ": "ㅝ", "ㅜㅔ": "ㅞ", "ㅜㅣ": "ㅟ", "ㅡㅣ": "ㅢ" };
+const FINAL_PAIR = { "ㄱㅅ": "ㄳ", "ㄴㅈ": "ㄵ", "ㄴㅎ": "ㄶ", "ㄹㄱ": "ㄺ", "ㄹㅁ": "ㄻ", "ㄹㅂ": "ㄼ", "ㄹㅅ": "ㄽ", "ㄹㅌ": "ㄾ", "ㄹㅍ": "ㄿ", "ㄹㅎ": "ㅀ", "ㅂㅅ": "ㅄ" };
+const FINAL_SPLIT = Object.fromEntries(Object.entries(FINAL_PAIR).map(([k, v]) => [v, [...k]]));
+const isJamo = (ch) => ch >= "ㄱ" && ch <= "ㅣ";
+const syllable = (c, j, f = 0) => String.fromCharCode(0xac00 + (c * 21 + j) * 28 + f);
+function joinJamo(prev, ch) {
+  const isV = JUNG.includes(ch);
+  const code = prev ? prev.charCodeAt(0) : 0;
+  if (prev.length === 1 && code >= 0xac00 && code <= 0xd7a3) {
+    const n = code - 0xac00, c = Math.floor(n / 588), j = Math.floor((n % 588) / 28), f = n % 28;
+    if (!isV) {
+      if (f === 0) { const fi = JONG.indexOf(ch); if (fi > 0) return syllable(c, j, fi); }
+      else { const pair = FINAL_PAIR[JONG[f] + ch]; if (pair) return syllable(c, j, JONG.indexOf(pair)); }
+      return prev + ch;
+    }
+    if (f === 0) { const pair = VOWEL_PAIR[JUNG[j] + ch]; return pair ? syllable(c, JUNG.indexOf(pair)) : prev + ch; }
+    // A final followed by a vowel moves over to start the next syllable.
+    const split = FINAL_SPLIT[JONG[f]];
+    if (split) return syllable(c, j, JONG.indexOf(split[0])) + syllable(CHO.indexOf(split[1]), JUNG.indexOf(ch));
+    const ci = CHO.indexOf(JONG[f]);
+    return ci >= 0 ? syllable(c, j) + syllable(ci, JUNG.indexOf(ch)) : prev + ch;
+  }
+  if (isV && CHO.includes(prev)) return syllable(CHO.indexOf(prev), JUNG.indexOf(ch));
+  if (isV && VOWEL_PAIR[prev + ch]) return VOWEL_PAIR[prev + ch];
+  return prev + ch;
+}
+
+// The syllable being composed in the page, shown there as an IME composition.
+let composing = "";
+async function compose(ch) {
+  const v = focusView || views[0];
+  if (!v) return;
+  const next = joinJamo(composing, ch);
+  if (next.length > 1) await cdp.send("Input.insertText", { text: next.slice(0, -1) }, v.session).catch(() => {});
+  composing = next.slice(-1);
+  await cdp.send("Input.imeSetComposition", { text: composing, selectionStart: 1, selectionEnd: 1 }, v.session).catch(() => {});
+}
+async function commitComposing() {
+  if (!composing) return;
+  const v = focusView || views[0];
+  const t = composing;
+  composing = "";
+  if (v) await cdp.send("Input.insertText", { text: t }, v.session).catch(() => {});
 }
 
 // ---------- input ----------
@@ -499,6 +576,7 @@ function toPage(v, col, row) {
 }
 
 async function mouse(b, col, row, release) {
+  if (!release) await commitComposing();
   if (row === 1 && !release && b < 32) {
     const hit = bar.find((r) => col >= r.from && col <= r.to);
     if (hit) return barAction(hit.action);
@@ -555,6 +633,7 @@ async function barAction(action) {
 }
 
 async function key(name, code, text, modifiers = 0) {
+  await commitComposing();
   const v = focusView || views[0];
   if (!v) return;
   await cdp.send("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", key: name, code: name, windowsVirtualKeyCode: code, text, modifiers }, v.session).catch(() => {});
@@ -563,6 +642,7 @@ async function key(name, code, text, modifiers = 0) {
 
 async function typeText(t) {
   const v = focusView || views[0];
+  if (t) await commitComposing();
   if (v && t) await cdp.send("Input.insertText", { text: t }, v.session).catch(() => {});
 }
 
@@ -614,8 +694,9 @@ async function plain(text) {
   if (editing !== null) {
     for (const ch of text) {
       if (ch === "\r") { const to = editing; editing = null; await go(to); }
-      else if (ch === "\x7f" || ch === "\b") editing = editing.slice(0, -1);
+      else if (ch === "\x7f" || ch === "\b") editing = [...editing].slice(0, -1).join("");
       else if (ch === "\x15") editing = "";
+      else if (isJamo(ch)) { const chars = [...editing]; const last = chars.pop() ?? ""; editing = chars.join("") + joinJamo(last, ch); }
       else if (ch >= " ") editing += ch;
     }
     return drawBar();
@@ -625,7 +706,13 @@ async function plain(text) {
   for (const ch of text) {
     const k = KEYS[ch];
     const c = ch.charCodeAt(0);
-    if (k) { await flush(); await key(k[0], k[1], k[2]); }
+    if (isJamo(ch)) { await flush(); await compose(ch); }
+    else if (composing && (ch === "\x7f" || ch === "\b")) {
+      composing = "";
+      const v = focusView || views[0];
+      if (v) await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 }, v.session).catch(() => {});
+    }
+    else if (k) { await flush(); await key(k[0], k[1], k[2]); }
     else if (c === 12) { await flush(); editing = ""; drawBar(); } // ctrl+L: edit the URL
     else if (c === 18) { await flush(); await barAction("reload"); } // ctrl+R
     else if (c > 0 && c < 27) { await flush(); const L = String.fromCharCode(c + 64); await key(L.toLowerCase(), L.charCodeAt(0), undefined, process.platform === "darwin" ? 4 : 2); }
