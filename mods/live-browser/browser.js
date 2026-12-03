@@ -176,6 +176,7 @@ let mode = ["fit", "web", "mobile", "both"].find((m) => m === (ARGS.mode || proc
 const fitScale = () => Number(ARGS.scale || process.env.LIVE_BROWSER_SCALE) || Math.max(1, Math.min(3, cellH() / 25));
 let url = URL_ARG || "";
 let editing = null; // URL text being typed in the bar
+let draft = ""; // what was typed there when you clicked away, until it's used
 let status = "";
 let bar = []; // clickable bar regions: { from, to, action }
 
@@ -375,7 +376,9 @@ async function ensureViews() {
       maxWidth: Math.round(s.css.width * s.dsf), maxHeight: Math.round(s.css.height * s.dsf),
     }, v.session);
   }
-  for (const v of views) if (url && v.url !== url) await navigate(v, url);
+  // Only a new view loads the page: a relayout (focus, resize, config) never reloads one,
+  // so what you typed in it stays.
+  for (const v of views) if (url && !v.url) await navigate(v, url);
 }
 let firstTarget = null;
 
@@ -593,7 +596,7 @@ async function mouse(b, col, row, release) {
   const button = ["left", "middle", "right"][btn] || "none";
   if (motion) return cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y, button: buttons ? button : "none", buttons }, v.session).catch(() => {});
   focusView = v;
-  if (editing !== null) { editing = null; drawBar(); }
+  if (editing !== null) { draft = editing; editing = null; drawBar(); }
   const bit = { left: 1, right: 2, middle: 4 }[button] || 0;
   buttons = release ? buttons & ~bit : buttons | bit;
   await cdp.send("Input.dispatchMouseEvent", {
@@ -620,7 +623,8 @@ async function barAction(action) {
   } else if (action === "reload") {
     for (const w of views) await cdp.send("Page.reload", {}, w.session).catch(() => {});
   } else if (action === "edit") {
-    editing = "";
+    // Clicking the URL again while typing keeps the text; coming back resumes the draft.
+    if (editing === null) editing = draft;
     drawBar();
   } else if (action.startsWith("mode:")) {
     mode = action.slice(5);
@@ -678,7 +682,7 @@ async function onInput(chunk) {
       if (editing === null && k) await key(k[0], k[1]);
     } else if (pending[0] === ESC && pending.length === 1) {
       pending = "";
-      if (editing !== null) { editing = null; drawBar(); } else await key("Escape", 27);
+      if (editing !== null) { draft = editing; editing = null; drawBar(); } else await key("Escape", 27);
     } else {
       // Plain text up to the next escape.
       const end = pending.indexOf(ESC, 1);
@@ -693,7 +697,7 @@ async function plain(text) {
   // Typing into the URL bar.
   if (editing !== null) {
     for (const ch of text) {
-      if (ch === "\r") { const to = editing; editing = null; await go(to); }
+      if (ch === "\r") { const to = editing; editing = null; draft = ""; if (to.trim()) await go(to); else drawBar(); }
       else if (ch === "\x7f" || ch === "\b") editing = [...editing].slice(0, -1).join("");
       else if (ch === "\x15") editing = "";
       else if (isJamo(ch)) { const chars = [...editing]; const last = chars.pop() ?? ""; editing = chars.join("") + joinJamo(last, ch); }
@@ -713,7 +717,7 @@ async function plain(text) {
       if (v) await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 }, v.session).catch(() => {});
     }
     else if (k) { await flush(); await key(k[0], k[1], k[2]); }
-    else if (c === 12) { await flush(); editing = ""; drawBar(); } // ctrl+L: edit the URL
+    else if (c === 12) { await flush(); editing = draft; drawBar(); } // ctrl+L: edit the URL
     else if (c === 18) { await flush(); await barAction("reload"); } // ctrl+R
     else if (c > 0 && c < 27) { await flush(); const L = String.fromCharCode(c + 64); await key(L.toLowerCase(), L.charCodeAt(0), undefined, process.platform === "darwin" ? 4 : 2); }
     else run += ch;
@@ -800,7 +804,8 @@ async function main() {
       cdp.send("Page.screencastFrameAck", { sessionId: msg.params.sessionId }, v.session).catch(() => {});
       drawFrame(v, msg.params.data);
     } else if (msg.method === "Page.frameNavigated" && !msg.params.frame.parentId) {
-      if (v === (focusView || views[0])) { url = msg.params.frame.url; v.url = url; drawBar(); writeInfo(); }
+      v.url = msg.params.frame.url;
+      if (v === (focusView || views[0])) { url = v.url; drawBar(); writeInfo(); }
     }
   });
 
