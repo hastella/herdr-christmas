@@ -6,7 +6,13 @@ import { v_flex, h_flex } from "gpui-base";
 import { agents, spaces, terminals, theme, run, pickFolder, setAgentOrder, home } from "herdr";
 
 const ICON = "mods/workspace-chrome";
-const TILES = ["#5b7fd6", "#3fa46a", "#8b6cd9", "#2a9d8f", "#e07a4f", "#c2569b", "#5f7891"];
+// Project tiles take the theme's own ANSI colors (blue, green, magenta, cyan, yellow, and
+// their bright pair), never red, which means "needs you". No colors of the mod's own.
+const TILE_SLOTS = ["ansi4", "ansi2", "ansi5", "ansi6", "ansi3", "ansi12", "ansi10", "ansi13", "ansi14"];
+const tiles = (t) => {
+  const hex = TILE_SLOTS.map((k) => t[k]).filter((c) => /^#[0-9a-f]{6}$/i.test(c ?? ""));
+  return hex.length ? hex : [t.accent];
+};
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 const norm = (p) => (p ?? "").replace(/[\\/]+$/, "").toLowerCase();
 const base = (p) => (p ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "~";
@@ -92,7 +98,8 @@ export default class ProjectTree extends View {
     const needs = g.items.some((i) => i.top === "blocked");
     const top = g.items.reduce((m, i) => ((RANK[i.top] ?? 0) > (RANK[m] ?? 0) ? i.top : m), null);
     const hover = this.hovered === g.key;
-    const tile = TILES[hash(g.key) % TILES.length];
+    const pal = tiles(t);
+    const tile = pal[hash(g.key) % pal.length];
     return h_flex()
       .id(`pj-${g.key}`)
       .h(32).px(8).mt(4).flex_none().gap(8).items_center().rounded(8)
