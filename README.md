@@ -25,8 +25,22 @@ The browser is [herdr-live-browser](https://github.com/hastella/herdr-live-brows
 
 - Needs Node 20+ and Chrome or Edge (set `LIVE_BROWSER_CHROME` to its path if it isn't found). It draws with the Kitty graphics protocol, which Herdr terminals support, and works on Windows.
 - The column lists the dev servers answering on the usual ports (5173, 3000, 8080, …). Click one to open it, or Ctrl+click a `localhost` URL in any terminal.
-- The bar: **☰ Local** goes back to the server list (the browser keeps running; **Back to browser** returns to it), ◀ ▶ ⟳, the URL (click it or press Ctrl+L to type one), and **Fit / Web / Mobile / Both**.
-- Click, scroll and type in the page as usual.
+- The bar: **☰ Local** goes back to the server list (the browser keeps running; **Back to browser** returns to it), ◀ ▶ ⟳, the URL, and **Fit / Web / Mobile / Both**. In the column, **Both** stacks the desktop over the phone so they fill it.
+- The URL works like a browser's: click it or press Ctrl+L and the address shows selected, so typing replaces it; the arrows, Home, End or a click put the caret where you want to edit, and what you typed is still there if you click away and back.
+- Click, scroll and type in the page as usual, Korean and other IME input included.
 - Agents can open pages too: `node ~/.config/herdr-app/mods/live-browser/launch.js http://localhost:5173`. The same browser is on CDP at `http://127.0.0.1:9333`, so Playwright's `connectOverCDP` drives the page you are looking at.
+
+### When to use it
+
+The column is for **watching and lightly using** the page next to the agents working on it: seeing each change land, checking desktop and phone at once, clicking through a flow or a short form, and watching an agent drive the page. For long sessions in the page (logging in to many accounts, long forms, DevTools, video or heavy animation), use a real Chrome window beside Herdr; agents can keep driving the same browser over CDP.
+
+### Limits
+
+- The page is drawn from frames, not shown in a real window: a little softer than a real window, slightly behind a real one when you click, and very fast animation drops frames.
+- No browser UI of its own: no DevTools, tabs, file picker, `alert` boxes, password manager or extensions.
+- Switching Fit / Web / Mobile / Both reopens the page, so text typed in it is lost. Resizing or refocusing doesn't.
+- One browser at a time, shared by every Herdr window.
+
+The full list is in the [herdr-live-browser README](https://github.com/hastella/herdr-live-browser#limits).
 
 See [RECIPE.md](RECIPE.md) for the full brief.
