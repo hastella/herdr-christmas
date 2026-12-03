@@ -177,6 +177,9 @@ const fitScale = () => Number(ARGS.scale || process.env.LIVE_BROWSER_SCALE) || M
 let url = URL_ARG || "";
 let editing = null; // URL text being typed in the bar
 let draft = ""; // what was typed there when you clicked away, until it's used
+let caret = 0; // where in editing (in characters) the next one goes
+let selAll = false; // the whole address is selected: typing replaces it
+let editView = null; // how the field is drawn, to turn a click into a caret position
 let status = "";
 let bar = []; // clickable bar regions: { from, to, action }
 
@@ -462,12 +465,29 @@ function drawBar() {
     : [["fit", " Fit "], ["web", " Web "], ["mobile", " Mobile "], ["both", " Both "]];
   const right = modes.map((m) => m[1]).join("").length + 1;
   const room = Math.max(4, term.cols - x - right - 1);
-  const text = editing !== null ? editing : url.startsWith("data:") ? "Local dev servers" : url;
-  // While editing, keep a cell free after the text for the cursor.
-  const fitted = fitEnd(text, editing !== null ? room - 1 : room);
-  const editX = x;
-  const caretX = editX + textWidth(fitted);
-  add(fitted + " ".repeat(Math.max(0, room - textWidth(fitted))), "edit", sgr(editing !== null ? theme.editing : theme.url));
+  let field, caretX = x;
+  if (editing === null) {
+    editView = null;
+    field = fitEnd(url.startsWith("data:") ? "Local dev servers" : url, room);
+  } else {
+    // Keep the caret in view, with a cell after the text for the cursor.
+    const chars = [...editing];
+    const wOf = (a, b) => chars.slice(a, b).reduce((w, c) => w + cellWidth(c), 0);
+    let first = 0;
+    while (first < caret && wOf(first, caret) + (first ? 1 : 0) > room - 1) first++;
+    let last = first, w = first ? 1 : 0;
+    while (last < chars.length && w + cellWidth(chars[last]) <= room - 1) w += cellWidth(chars[last++]);
+    const lead = first ? "…" : "";
+    caretX = x + textWidth(lead + chars.slice(first, caret).join(""));
+    field = lead + chars.slice(first, last).join("");
+    editView = { x0: x + lead.length, first, chars };
+  }
+  const pad = " ".repeat(Math.max(0, room - textWidth(field)));
+  if (editing !== null && selAll && field) {
+    // The whole address selected, as a browser shows it when you click in.
+    add(field, "edit", sgr(theme.editing) + `${ESC}[7m`);
+    add(pad, "edit", sgr(theme.editing));
+  } else add(field + pad, "edit", sgr(editing !== null ? theme.editing : theme.url));
   add(" ");
   for (const [m, label] of modes) add(label, "mode:" + m, sgr(mode === m ? theme.modeActive : theme.mode));
   out(`${ESC}7${ESC}[1;1H${ESC}[2K` + s + `${ESC}8`);
@@ -560,7 +580,7 @@ async function commitComposing() {
 const KEYS = {
   "\r": ["Enter", 13, "\r"], "\x7f": ["Backspace", 8], "\b": ["Backspace", 8], "\t": ["Tab", 9],
   [`${ESC}[A`]: ["ArrowUp", 38], [`${ESC}[B`]: ["ArrowDown", 40], [`${ESC}[C`]: ["ArrowRight", 39], [`${ESC}[D`]: ["ArrowLeft", 37],
-  [`${ESC}[H`]: ["Home", 36], [`${ESC}[F`]: ["End", 35], [`${ESC}[3~`]: ["Delete", 46],
+  [`${ESC}[H`]: ["Home", 36], [`${ESC}[F`]: ["End", 35], [`${ESC}[1~`]: ["Home", 36], [`${ESC}[4~`]: ["End", 35], [`${ESC}OH`]: ["Home", 36], [`${ESC}OF`]: ["End", 35], [`${ESC}[3~`]: ["Delete", 46],
   [`${ESC}[5~`]: ["PageUp", 33], [`${ESC}[6~`]: ["PageDown", 34], [ESC]: ["Escape", 27],
 };
 
@@ -582,7 +602,7 @@ async function mouse(b, col, row, release) {
   if (!release) await commitComposing();
   if (row === 1 && !release && b < 32) {
     const hit = bar.find((r) => col >= r.from && col <= r.to);
-    if (hit) return barAction(hit.action);
+    if (hit) return barAction(hit.action, col);
     return;
   }
   const v = viewAt(col, row) || (b & 32 ? focusView : null);
@@ -596,7 +616,7 @@ async function mouse(b, col, row, release) {
   const button = ["left", "middle", "right"][btn] || "none";
   if (motion) return cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y, button: buttons ? button : "none", buttons }, v.session).catch(() => {});
   focusView = v;
-  if (editing !== null) { draft = editing; editing = null; drawBar(); }
+  if (editing !== null) stopEdit(true);
   const bit = { left: 1, right: 2, middle: 4 }[button] || 0;
   buttons = release ? buttons & ~bit : buttons | bit;
   await cdp.send("Input.dispatchMouseEvent", {
@@ -604,7 +624,7 @@ async function mouse(b, col, row, release) {
   }, v.session).catch(() => {});
 }
 
-async function barAction(action) {
+async function barAction(action, col) {
   const v = focusView || views[0];
   if (action === "back" || action === "forward") {
     for (const w of views) {
@@ -623,9 +643,7 @@ async function barAction(action) {
   } else if (action === "reload") {
     for (const w of views) await cdp.send("Page.reload", {}, w.session).catch(() => {});
   } else if (action === "edit") {
-    // Clicking the URL again while typing keeps the text; coming back resumes the draft.
-    if (editing === null) editing = draft;
-    drawBar();
+    startEdit(col);
   } else if (action.startsWith("mode:")) {
     mode = action.slice(5);
     out(`${ESC}[2J`);
@@ -679,10 +697,11 @@ async function onInput(chunk) {
     } else if ((m = /^\x1b\[(?:\d+;)*\d*[A-Za-z~]/.exec(pending)) && pending.length > 1) {
       pending = pending.slice(m[0].length);
       const k = KEYS[m[0]];
-      if (editing === null && k) await key(k[0], k[1]);
+      if (k && editing !== null) { editKey(k[0]); drawBar(); }
+      else if (k) await key(k[0], k[1]);
     } else if (pending[0] === ESC && pending.length === 1) {
       pending = "";
-      if (editing !== null) { draft = editing; editing = null; drawBar(); } else await key("Escape", 27);
+      if (editing !== null) stopEdit(true); else await key("Escape", 27);
     } else {
       // Plain text up to the next escape.
       const end = pending.indexOf(ESC, 1);
@@ -693,15 +712,78 @@ async function onInput(chunk) {
   }
 }
 
+// ---------- the URL field ----------
+// Like a browser's: clicking in shows the address selected (typing replaces it, the
+// arrows keep it), a click in the text puts the caret there, Home/End/arrows move
+// it, and what you typed survives clicking away until you press Enter.
+
+function startEdit(col) {
+  if (editing === null) {
+    if (draft) { editing = draft; selAll = false; }
+    else { editing = url.startsWith("data:") ? "" : url; selAll = editing !== ""; }
+    caret = [...editing].length;
+  } else if (col !== undefined && editView) {
+    selAll = false;
+    let cx = editView.x0, i = editView.first;
+    const chars = editView.chars;
+    while (i < chars.length && cx + cellWidth(chars[i]) / 2 <= col) cx += cellWidth(chars[i++]);
+    caret = i;
+  }
+  drawBar();
+}
+
+function stopEdit(keep) {
+  draft = keep ? editing : "";
+  editing = null;
+  selAll = false;
+  drawBar();
+}
+
+function editInsert(ch) {
+  let chars = [...editing];
+  if (selAll) { chars = []; caret = 0; selAll = false; }
+  if (isJamo(ch) && caret > 0) {
+    const joined = [...joinJamo(chars[caret - 1], ch)];
+    chars.splice(caret - 1, 1, ...joined);
+    caret += joined.length - 1;
+  } else {
+    chars.splice(caret, 0, ch);
+    caret++;
+  }
+  editing = chars.join("");
+}
+
+function editKey(name) {
+  const chars = [...editing];
+  if (selAll) {
+    selAll = false;
+    if (name === "Backspace" || name === "Delete") { editing = ""; caret = 0; }
+    else if (name === "ArrowLeft" || name === "Home") caret = 0;
+    else caret = chars.length;
+    return;
+  }
+  if (name === "ArrowLeft") caret = Math.max(0, caret - 1);
+  else if (name === "ArrowRight") caret = Math.min(chars.length, caret + 1);
+  else if (name === "Home") caret = 0;
+  else if (name === "End") caret = chars.length;
+  else if (name === "Backspace" && caret > 0) { chars.splice(caret - 1, 1); caret--; editing = chars.join(""); }
+  else if (name === "Delete" && caret < chars.length) { chars.splice(caret, 1); editing = chars.join(""); }
+}
+
 async function plain(text) {
   // Typing into the URL bar.
   if (editing !== null) {
     for (const ch of text) {
-      if (ch === "\r") { const to = editing; editing = null; draft = ""; if (to.trim()) await go(to); else drawBar(); }
-      else if (ch === "\x7f" || ch === "\b") editing = [...editing].slice(0, -1).join("");
-      else if (ch === "\x15") editing = "";
-      else if (isJamo(ch)) { const chars = [...editing]; const last = chars.pop() ?? ""; editing = chars.join("") + joinJamo(last, ch); }
-      else if (ch >= " ") editing += ch;
+      if (ch === "\r") {
+        const to = editing;
+        stopEdit(false);
+        if (to.trim()) await go(to);
+        return;
+      }
+      if (ch === "\x7f" || ch === "\b") editKey("Backspace");
+      else if (ch === "\x15") { editing = ""; caret = 0; selAll = false; } // ctrl+U
+      else if (ch === "\x0c" || ch === "\x01") { selAll = true; caret = [...editing].length; } // ctrl+L, ctrl+A
+      else if (ch >= " ") editInsert(ch);
     }
     return drawBar();
   }
@@ -717,7 +799,7 @@ async function plain(text) {
       if (v) await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 }, v.session).catch(() => {});
     }
     else if (k) { await flush(); await key(k[0], k[1], k[2]); }
-    else if (c === 12) { await flush(); editing = draft; drawBar(); } // ctrl+L: edit the URL
+    else if (c === 12) { await flush(); startEdit(); } // ctrl+L: edit the URL
     else if (c === 18) { await flush(); await barAction("reload"); } // ctrl+R
     else if (c > 0 && c < 27) { await flush(); const L = String.fromCharCode(c + 64); await key(L.toLowerCase(), L.charCodeAt(0), undefined, process.platform === "darwin" ? 4 : 2); }
     else run += ch;
